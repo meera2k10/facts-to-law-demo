@@ -196,7 +196,8 @@ dec_key = f'dec-{key_hash}'
 if dec_key in st.session_state and len(st.session_state[dec_key]) == len(table):
     table['decision'] = st.session_state[dec_key]
 
-tab_story, tab_sheet, tab_graph, tab_review = st.tabs(['📖 What happened & next', '📋 Fact sheet', '🕸️ Knowledge graph', '✅ Review provisions'])
+tab_story, tab_arg, tab_sheet, tab_graph, tab_review = st.tabs(['📖 What happened & next', '⚖️ Evidence for & against',
+                                                                  '📋 Fact sheet', '🕸️ Knowledge graph', '✅ Review provisions'])
 
 # ---------------------------------------------------------------- review (built first so decisions apply everywhere)
 with tab_review:
@@ -276,6 +277,66 @@ with tab_sheet:
     if fs['provisions']:
         st.markdown('**Provisions to check**')
         st.dataframe(pd.DataFrame(fs['provisions'])[['fact_id', 'article_id', 'provision', 'decision']], hide_index=True, width='stretch')
+
+# ---------------------------------------------------------------- evidence for and against a claim
+with tab_arg:
+    st.caption('Pick a claim about what happened. Green arrows = facts that support it, red = facts against it, '
+               'amber = gaps. Hover a dot to read the fact.')
+    options = [c for c, _ in core.CLAIMS.get(cid, [])] + ['✏️ Write my own claim (AI)']
+    pick = st.radio('Claim', options, key=f'claim-{cid}')
+    arg, dropped = None, 0
+    if pick.startswith('✏️'):
+        own = st.text_input('Your claim (a neutral statement about what happened)', key=f'own-{cid}',
+                            placeholder='e.g. The window was broken before the victim returned.')
+        arg_key = f'arg-{key_hash}-{hashlib.md5(own.encode()).hexdigest()}'
+        if st.button('Weigh the evidence with AI', disabled=not (own and KEY and use_ai and runs_left() > 0)):
+            if not st.session_state.owner:
+                st.session_state.ai_runs += 1
+            with st.spinner('Weighing...'):
+                got, note, dropped = core.ai_argument(case, own, res, KEY, MODEL)
+            st.session_state[arg_key] = (got, dropped) if got else None
+            if not got:
+                st.error(f'The AI could not answer ({note}).')
+        if st.session_state.get(arg_key):
+            arg, dropped = st.session_state[arg_key]
+    else:
+        idx = options.index(pick)
+        arg_key = f'arg-{key_hash}-{idx}'
+        if st.button('Re-check with AI', disabled=not (KEY and use_ai and runs_left() > 0), help='Uses one AI run.'):
+            if not st.session_state.owner:
+                st.session_state.ai_runs += 1
+            with st.spinner('Weighing...'):
+                got, note, d = core.ai_argument(case, pick, res, KEY, MODEL)
+            if got:
+                st.session_state[arg_key] = (got, d)
+            else:
+                st.error(f'The AI could not answer ({note}); showing the rule-based view.')
+        arg, dropped = st.session_state.get(arg_key) or (core.template_argument(cid, idx, res), 0)
+    if arg:
+        st.markdown(f"**Claim:** {arg['claim']}")
+        st.success(core.argument_summary(arg, res), icon='🧭')
+        if arg.get('ai_summary'):
+            st.caption('AI summary: ' + arg['ai_summary'])
+        st.caption(f"Weighed by: {'AI, checked' if arg['mode'] == 'AI' else 'rules'}"
+                   + (f' · {dropped} AI item(s) removed by the checks' if dropped else '')
+                   + ' · This shows the balance of recorded evidence, not a finding.')
+        N, E = core.argument_graph(arg, res)
+        html_arg = core.argument_graph_html(N, E)
+        if hasattr(st, 'iframe'):
+            st.iframe(html_arg, height=680)
+        else:
+            import streamlit.components.v1 as components
+            components.html(html_arg, height=680)
+        cf, ca, cg = st.columns(3)
+        facts_by_id = {f['fact_id']: f for f in res['facts']}
+        for col, k, title in ((cf, 'for', '✅ Supports'), (ca, 'against', '❌ Goes against'), (cg, 'gap', '❓ Gaps')):
+            col.markdown(f'**{title}**')
+            for it in arg[k]:
+                kinds = {facts_by_id[f]['kind'] for f in it['facts'] if f in facts_by_id}
+                tag = 'record' if kinds == {'documented'} else 'statement' if kinds == {'stated'} else 'mixed'
+                col.markdown(f"- {it['reason']} `{', '.join(it['facts'])}`" + (f' · _{tag}_' if k != 'gap' else ''))
+            if not arg[k]:
+                col.caption('None recorded.')
 
 # ---------------------------------------------------------------- graph
 with tab_graph:

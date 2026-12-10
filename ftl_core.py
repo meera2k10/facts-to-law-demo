@@ -341,14 +341,14 @@ def graph_html(N, E, height=560):
                                   ('Stated fact', GRAPH_COLORS['stated']), ('Documented fact', GRAPH_COLORS['documented']),
                                   ('Provision', GRAPH_COLORS['provision']), ('Removed opinion', GRAPH_COLORS['opinion'])])
     return f"""<div style='font:13px system-ui,Arial;color:#555;margin-bottom:6px'>{legend}</div>
-<div id='g' style='height:{height}px;border:1px solid #ddd;border-radius:10px'></div>
+<div id='g' style='height:{height}px;border:1px solid #ddd;border-radius:10px;background:#fff'></div>
 <script src='https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js'></script>
 <script>
 const nodes = new vis.DataSet({_safe_json(N)});
-const edges = new vis.DataSet({_safe_json([{**e, 'arrows': 'to', 'font': {'size': 9, 'color': '#999', 'strokeWidth': 0},
+const edges = new vis.DataSet({_safe_json([{**e, 'arrows': 'to', 'font': {'size': 10, 'color': '#555', 'strokeWidth': 3, 'strokeColor': '#ffffff'},
                                             'color': {'color': e.get('color') or '#bbb'}} for e in E])});
 new vis.Network(document.getElementById('g'), {{nodes, edges}}, {{
-  nodes: {{shape: 'dot', font: {{size: 12, color: '#333'}}, borderWidth: 0}},
+  nodes: {{shape: 'dot', font: {{size: 14, color: '#111', strokeWidth: 3, strokeColor: '#ffffff'}}, borderWidth: 0}},
   edges: {{smooth: {{type: 'continuous'}}, width: 1}},
   physics: {{solver: 'forceAtlas2Based', forceAtlas2Based: {{gravitationalConstant: -60, springLength: 90}}, stabilization: {{iterations: 200}}}},
   interaction: {{hover: true, tooltipDelay: 100}}
@@ -505,3 +505,164 @@ def summary_html(s):
     return (f"<h2>What happened</h2><p>{story}</p>" + (f"<h2>Gaps in the evidence</h2><ul>{gaps}</ul>" if gaps else '') +
             (f"<h2>Suggested next steps</h2><table><tr><th>#</th><th>Step</th><th>Owner</th><th>Facts</th><th>Provisions</th></tr>{steps}</table>" if steps else '') +
             "<p class='note'>Suggestions only. Whether an offence, breach or error happened is decided by the responsible authority, not by this tool.</p>")
+
+# ---------------------------------------------------------------- evidence for and against a claim (argument map)
+# Claims are neutral questions about what happened. Rules: (words in the fact, stance, reason). Stance: for / against / gap.
+CLAIMS = {
+ 'POLICE-001': [
+   ('The bag was taken from the victim\'s car on 3 November 2026.', [
+     (['bag was missing'], 'for', 'The victim reports the bag missing from the back seat.'),
+     (['window was broken'], 'for', 'The victim found a window broken on return.'),
+     (['glass breaking'], 'for', 'An independent witness heard glass breaking at the time.'),
+     (['carrying a black bag'], 'for', 'The witness saw a man leaving with a black bag.'),
+     (["at the victim's car"], 'for', 'Camera shows a person at the victim\'s car during the gap.'),
+     (['carrying a dark bag'], 'for', 'Camera shows the person leaving with a bag.'),
+     (['broken glass photographed'], 'for', 'Police recorded broken glass at the scene.'),
+     (['worth about'], 'gap', 'Ownership and value of the bag are stated, not yet documented.')]),
+   ('The person in the grey hoodie on camera is the person who took the bag.', [
+     (["at the victim's car"], 'for', 'Camera places the person at the car at 20:03.'),
+     (['carrying a dark bag'], 'for', 'The same person leaves at 20:06 with a dark bag.'),
+     (['grey hoodie walking'], 'for', 'Witness description matches the camera (grey hoodie, bag).'),
+     (['did not see his face'], 'against', 'No one saw the face, so identity is not established.'),
+     (['carrying a dark bag'], 'gap', 'Camera says "dark bag"; the victim says "black" — the bag itself has not been recovered.')])],
+ 'COURT-001': [
+   ('The June 2025 salary was paid.', [
+     (['paid in cash'], 'for', 'The employer says it was paid in cash on 5 July 2025.'),
+     (['was not paid'], 'against', 'The claimant says June and July were not paid.'),
+     (['no salary credit'], 'against', 'Bank record shows no salary credit in June or July 2025.'),
+     (['appear every month'], 'against', 'Salary was always paid by bank before, so cash would be a change.'),
+     (['paid in cash'], 'gap', 'No cash receipt or signed payroll record is in the file.')]),
+   ('The claimant did not return the company laptop.', [
+     (['return a company laptop'], 'for', 'The employer says the laptop was not returned.'),
+     (['return a company laptop'], 'gap', 'No handover record either way; the claimant has not answered this point.')])],
+ 'HOSP-001': [
+   ('Falls care matched the patient\'s risk level.', [
+     (['morse fall score'], 'for', 'Fall risk was assessed on admission (score recorded).'),
+     (['no fall reassessment'], 'against', 'No reassessment is recorded after admission.'),
+     (['call bell was out of reach'], 'against', 'The call bell was out of reach for a high-risk patient.'),
+     (['trying to walk to the bathroom'], 'gap', 'Toileting help offered overnight is not recorded.'),
+     (['no fall reassessment'], 'gap', 'A reassessment may have been done but not written down.')]),
+   ('The patient was reviewed and the family told after the fall.', [
+     (['reviewed at 03:10'], 'for', 'A doctor reviewed the patient 30 minutes after she was found.'),
+     (['x-ray of the left hip ordered'], 'for', 'Imaging was ordered for the hip.'),
+     (['showed no fracture'], 'for', 'The X-ray result is recorded.'),
+     (['daughter was informed'], 'for', 'The daughter was told by phone at 09:30.'),
+     (['found on the floor'], 'gap', 'The exact time of the fall is unknown; no one saw it.')])],
+}
+
+def template_argument(cid, claim_idx, res):
+    claim, rules = CLAIMS[cid][claim_idx]
+    blob = {f['fact_id']: (f.get('quote', '') + ' ' + f['text']).lower() for f in res['facts']}
+    items = {'for': [], 'against': [], 'gap': []}
+    for words, stance, reason in rules:
+        hits = [fid for fid, b in blob.items() if any(w in b for w in words)]
+        if hits:
+            items[stance].append({'facts': hits[:2], 'reason': reason})
+    return {'claim': claim, **items, 'mode': 'Template'}
+
+ARG_SYSTEM = """You help a reviewer weigh recorded facts for and against ONE neutral claim. You never decide the claim.
+Output JSON: {"for": [{"facts": ["F1"], "reason": "..."}], "against": [{"facts": ["F2"], "reason": "..."}],
+              "gap": [{"facts": ["F3"], "reason": "..."}], "summary": "..."}
+Rules: put a fact under "for" if it makes the claim more likely, "against" if it makes it less likely; "gap" for what is
+missing or unclear. Each reason is one short neutral sentence. Note whether a fact is a statement (a person's account) or a
+record (document, camera, test). "summary" is 2-3 sentences describing the balance of the recorded evidence and the main gap.
+Never say the claim is true, false, proven, or that anyone is guilty, lying, liable or negligent. Use only the fact ids given."""
+
+ARG_BANNED = VERDICT_WORDS + ['is true', 'is false', 'lying', 'lied', 'false claim', 'not credible', 'credible']
+
+def ai_argument(case, claim, res, key, model):
+    user = f'Claim: {claim}\n\nFacts:\n' + '\n'.join(f"[{f['fact_id']}] ({f['kind']}) {f['text']}" for f in res['facts'])
+    out, note = groq_json(key, model, ARG_SYSTEM, user)
+    if not isinstance(out, dict):
+        return None, note, 0
+    fids = {f['fact_id'] for f in res['facts']}
+    result, dropped = {'claim': claim, 'mode': 'AI'}, 0
+    for k in ('for', 'against', 'gap'):
+        keep = []
+        for it in out.get(k) or []:
+            fs = [f for f in it.get('facts', []) if f in fids]
+            if (it.get('facts') and len(fs) != len(it['facts'])) or (k != 'gap' and not fs) or \
+               any(w in str(it.get('reason', '')).lower() for w in ARG_BANNED):
+                dropped += 1; continue
+            keep.append({'facts': fs, 'reason': str(it.get('reason', ''))})
+        result[k] = keep
+    summ = str(out.get('summary', ''))
+    result['ai_summary'] = '' if any(w in summ.lower() for w in ARG_BANNED) else summ
+    dropped += 0 if result['ai_summary'] or not summ else 1
+    return result, 'ok', dropped
+
+def argument_summary(arg, res):
+    kind = {f['fact_id']: f['kind'] for f in res['facts']}
+    def split(items):
+        ids = sorted({f for it in items for f in it['facts']}, key=lambda x: int(x[1:]) if x[1:].isdigit() else 0)
+        return ids, sum(kind.get(i) == 'documented' for i in ids), sum(kind.get(i) == 'stated' for i in ids)
+    fi, fd, fs_ = split(arg['for']); ai, ad, as_ = split(arg['against'])
+    if fi and not ai:
+        lean = 'The recorded facts point one way: they support the claim and none go against it.'
+    elif ai and not fi:
+        lean = 'The recorded facts point one way: they go against the claim and none support it.'
+    elif fd + 0.5 * fs_ > (ad + 0.5 * as_) * 1.5:
+        lean = 'More of the recorded evidence supports the claim than goes against it.'
+    elif (ad + 0.5 * as_) > (fd + 0.5 * fs_) * 1.5:
+        lean = 'More of the recorded evidence goes against the claim than supports it.'
+    else:
+        lean = 'The recorded evidence is mixed.'
+    txt = (f"{lean} For: {len(fi)} fact(s) ({fd} from records, {fs_} from statements). "
+           f"Against: {len(ai)} fact(s) ({ad} from records, {as_} from statements). Gaps: {len(arg['gap'])}.")
+    if fi and fd == 0:
+        txt += ' The support rests only on what people say; no record backs it yet.'
+    if arg['gap']:
+        txt += ' Main gap: ' + arg['gap'][0]['reason']
+    return txt
+
+def argument_graph(arg, res):
+    """Fixed layout: claim in the centre, supporting facts on the left, opposing facts on the right, gaps below."""
+    text = {f['fact_id']: f['text'] for f in res['facts']}
+    N = [{'id': 'C', 'label': _wrap(arg['claim'], 34), 'shape': 'box', 'x': 0, 'y': 0, 'color': '#EEEDFE',
+          'font': {'size': 15, 'color': '#26215C'}, 'margin': 12, 'borderWidth': 1}]
+    E = []
+    kinds = {f['fact_id']: f['kind'] for f in res['facts']}
+    def side(items, x, color, label, prefix):
+        fill = '#E1F5EE' if prefix == 'F' else '#FCEBEB'
+        dark = '#04342C' if prefix == 'F' else '#501313'
+        for i, it in enumerate(items):
+            nid = f'{prefix}{i}'
+            y = (i - (len(items) - 1) / 2) * 105
+            ks = {kinds.get(f) for f in it['facts']}
+            tag = 'record' if ks == {'documented'} else 'statement' if ks == {'stated'} else 'mixed'
+            N.append({'id': nid, 'label': f"{', '.join(it['facts'])} · {tag}\n" + _wrap(it['reason'], 34),
+                      'title': ' | '.join(text.get(f, '') for f in it['facts']), 'shape': 'box', 'x': x, 'y': y,
+                      'color': {'background': fill, 'border': color}, 'borderWidth': 2 if tag == 'record' else 1,
+                      'shapeProperties': {'borderDashes': False if tag == 'record' else [4, 3]},
+                      'font': {'size': 13, 'color': dark, 'align': 'left'}, 'margin': 8, 'widthConstraint': {'maximum': 260}})
+            E.append({'from': nid, 'to': 'C', 'color': {'color': color}, 'width': 2 if tag == 'record' else 1.2, 'arrows': 'to'})
+    side(arg['for'], -420, '#1D9E75', 'supports', 'F')
+    side(arg['against'], 420, '#E24B4A', 'against', 'A')
+    for i, it in enumerate(arg['gap']):
+        nid = f'G{i}'
+        x = (i - (len(arg['gap']) - 1) / 2) * 300
+        N.append({'id': nid, 'label': _wrap('Gap: ' + it['reason'], 32), 'shape': 'box', 'x': x, 'y': max(200, 60 * max(len(arg['for']), len(arg['against']), 1)), 'color': '#FAEEDA',
+                  'font': {'size': 12, 'color': '#633806'}, 'margin': 8})
+        E.append({'from': 'C', 'to': nid, 'dashes': True, 'color': {'color': '#BA7517'}, 'arrows': 'to'})
+    return N, E
+
+def _wrap(s, n):
+    words, lines, cur = str(s).split(), [], ''
+    for w in words:
+        if len(cur) + len(w) + 1 > n and cur:
+            lines.append(cur); cur = w
+        else:
+            cur = (cur + ' ' + w).strip()
+    return '\n'.join(lines + [cur])
+
+def argument_graph_html(N, E, height=620):
+    return f"""<div style='font:13px system-ui,Arial;color:#333;margin-bottom:6px;display:flex;justify-content:space-between'>
+<span style='color:#0F6E56'>◀ Supports the claim</span><span>Solid border = record · dashed = a person's statement</span><span style='color:#A32D2D'>Goes against the claim ▶</span></div>
+<div id='a' style='height:{height}px;border:1px solid #ddd;border-radius:10px;background:#fff'></div>
+<script src='https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js'></script>
+<script>
+const net = new vis.Network(document.getElementById('a'),
+  {{nodes: new vis.DataSet({_safe_json(N)}), edges: new vis.DataSet({_safe_json(E)})}},
+  {{physics: false, edges: {{smooth: false}}, interaction: {{hover: true, zoomView: true, dragView: true}}}});
+net.once('afterDrawing', () => net.fit({{animation: false}}));
+</script>"""
