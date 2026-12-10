@@ -220,7 +220,7 @@ def link_table(res, law):
         'demo_text': not bool(lib.loc[l['article_id'], 'official']), 'why': l['why'], 'confidence': l.get('confidence', ''),
         'decision': 'pending'} for l in res['links']])
 
-def report_html(cid, case, res, table, reviewer, today, fs=None):
+def report_html(cid, case, res, table, reviewer, today, fs=None, summary=None):
     e = lambda x: H.escape(str(x))
     rf = ''.join(f"<tr><td>{f['fact_id']}</td><td>{f['kind']}</td><td>{f['source_id']}</td><td>{e(f['text'])}</td></tr>" for f in res['facts'])
     rr = ''.join(f"<tr><td>{x.get('source_id','')}</td><td>{e(x.get('quote',''))}</td><td>{e(x['reason'])}</td></tr>" for x in res['removed'])
@@ -245,7 +245,7 @@ table{{border-collapse:collapse;width:100%;margin:8px 0 20px}}td,th{{border:1px 
 th{{background:#f3f3f3;text-align:left}}.note{{background:#fff4d6;padding:10px;border-radius:6px}}</style></head><body>
 <h1>{cid}: {e(case['title'])}</h1><p class='note'>Facts-only record and candidate provisions for human review. No finding of fault or liability.
 Provisions marked DEMO are synthetic test text, not law. Generated {today} | facts: {res['modes']['facts']} | links: {res['modes']['links']} | reviewer: {e(reviewer)}</p>
-{parties_html}<h2>Sources</h2><ul>{srcs}</ul>{timeline_html}<h2>Recorded facts</h2><table><tr><th>ID</th><th>Kind</th><th>Source</th><th>Fact</th></tr>{rf}</table>
+{summary_html(summary) if summary else ''}{parties_html}<h2>Sources</h2><ul>{srcs}</ul>{timeline_html}<h2>Recorded facts</h2><table><tr><th>ID</th><th>Kind</th><th>Source</th><th>Fact</th></tr>{rf}</table>
 <h2>Removed as opinion or ungrounded</h2><table><tr><th>Source</th><th>Text</th><th>Reason</th></tr>{rr}</table>
 <h2>Candidate provisions</h2><table><tr><th>Fact</th><th>Article</th><th>Provision</th><th>Why relevant</th><th>Confidence</th><th>Decision</th></tr>{rl}</table>
 </body></html>"""
@@ -391,3 +391,117 @@ def translate(key, model, text, src, tgt):
     out, note = groq_json(key, model, TRANSLATE_SYSTEM.format(src=LANGS[src], tgt=LANGS[tgt]), text)
     t = out.get('translation') if isinstance(out, dict) else None
     return (t.strip(), 'ok') if t else (None, note)
+
+# ---------------------------------------------------------------- story, gaps and next steps (no verdicts)
+VERDICT_WORDS = JUDGEMENT + ['committed', 'crime was', 'offence was', 'offense was', 'perpetrator', 'convict', 'proven', 'proves', 'proof that', 'definitely']
+
+SUMMARY_SYSTEM = """You help a {role} prepare a case. You never decide whether a crime, breach or error happened.
+You get numbered facts (F-ids) and provisions to check (article ids). Output JSON:
+{{"story": [{{"sentence": "...", "facts": ["F1"]}}],
+  "gaps": [{{"gap": "...", "facts": ["F2"]}}],
+  "next_steps": [{{"step": "...", "owner": "...", "why": "...", "facts": ["F3"], "provisions": ["ID"]}}]}}
+Rules:
+1. story: 3 to 6 short sentences telling what happened in time order, using only the facts; attribute claims ("the victim says").
+2. gaps: what the facts do not yet show that a {role} would want to know (identity, proof, missing record, conflicting accounts).
+3. next_steps: 3 to 6 practical actions (collect, verify, interview, preserve, notify, review policy). owner is a role such as
+   {owners}. Every step cites at least one fact id; cite provision ids only from the list given.
+4. Never say anyone is guilty, liable, negligent or at fault, and never say a crime or breach was committed or proven.
+5. Use only the ids given. Plain English."""
+
+ROLES = {'police': ('police investigator', 'investigating officer, prosecutor, victim support'),
+         'court': ('court case officer', "claimant's lawyer, employer's lawyer, court case officer"),
+         'hospital': ('patient-safety reviewer', 'ward nurse, doctor, patient-safety team, family liaison')}
+
+# Template rules used when the AI is off: (domain, words in any fact, kind, text, owner)
+NEXT_RULES = [
+ ('police', ['cctv', 'camera', 'footage'], 'step', 'Collect footage from nearby cameras and the stairwell exit to follow the person seen.', 'investigating officer'),
+ ('police', ['did not see his face', 'not see his face'], 'gap', 'No one has identified the person; the witness did not see a face.', ''),
+ ('police', ['witness'], 'step', 'Take a full signed statement from the witness and ask for a description.', 'investigating officer'),
+ ('police', ['worth', 'aed'], 'step', 'Ask the victim for proof of ownership and value (receipt, serial number).', 'investigating officer'),
+ ('police', ['worth', 'aed'], 'gap', 'Ownership and value of the stolen items are stated but not yet documented.', ''),
+ ('police', ['id card'], 'step', 'Advise the victim to report the lost work ID card to the employer.', 'victim support'),
+ ('police', ['glass', 'broken'], 'step', 'Keep the scene photographs and check the car for fingerprints.', 'investigating officer'),
+ ('court', ['cash'], 'gap', 'The employer says June salary was paid in cash; no receipt is in the file.', ''),
+ ('court', ['cash'], 'step', 'Ask the employer to produce a signed cash receipt or payroll record for June.', "claimant's lawyer"),
+ ('court', ['laptop'], 'step', 'Ask both sides for records on whether the laptop was returned.', 'court case officer'),
+ ('court', ['laptop'], 'gap', 'No record shows whether the laptop was returned.', ''),
+ ('court', ['end-of-service'], 'step', 'Calculate the end-of-service amount from the contract basic salary and dates of service.', "claimant's lawyer"),
+ ('court', ['bank'], 'step', 'Obtain the full bank statements for June to August 2025.', "claimant's lawyer"),
+ ('hospital', ['no fall reassessment'], 'gap', 'No fall-risk reassessment is recorded after admission.', ''),
+ ('hospital', ['no fall reassessment', 'morse'], 'step', 'Check whether a reassessment was done but not recorded, and review the falls care plan.', 'patient-safety team'),
+ ('hospital', ['call bell'], 'step', 'Check bedside set-up (call bell, bed height) for high-risk patients on the ward.', 'ward nurse'),
+ ('hospital', ['bruise', 'x-ray'], 'step', 'Continue post-fall observations and document follow-up.', 'doctor'),
+ ('hospital', ['informed', 'daughter'], 'step', 'Record the open-disclosure conversation and offer a follow-up meeting.', 'family liaison'),
+ ('hospital', ['found on the floor'], 'gap', 'No one saw the fall happen; the time of the fall is unknown.', ''),
+]
+
+def _check_items(items, key, fact_ids, prov_ids):
+    ok = []
+    for it in items or []:
+        txt = ' '.join(str(it.get(k, '')) for k in (key, 'why'))
+        fs = [f for f in it.get('facts', []) if f in fact_ids]
+        ps = [p for p in it.get('provisions', []) if p in prov_ids]
+        if any(w in txt.lower() for w in VERDICT_WORDS):
+            continue
+        if it.get('facts') and len(fs) != len(it['facts']):
+            continue
+        if it.get('provisions') and len(ps) != len(it['provisions']):
+            continue
+        if key != 'gap' and not fs:
+            continue
+        ok.append({**it, 'facts': fs, 'provisions': ps})
+    return ok
+
+def template_summary(case, res, table):
+    tl = timeline(case, res['facts'])
+    story = [{'sentence': x['fact'], 'facts': [x['fact_id']]} for x in tl][:6]
+    blob = {f['fact_id']: (f.get('quote', '') + ' ' + f['text']).lower() for f in res['facts']}
+    gaps, steps, seen = [], [], set()
+    provs_by_fact = {}
+    for x in (table.to_dict('records') if len(table) else []):
+        if x['decision'] != 'reject':
+            provs_by_fact.setdefault(x['fact_id'], []).append(x['article_id'])
+    for dom, words, kind, text, owner in NEXT_RULES:
+        if dom != case['domain'] or text in seen:
+            continue
+        hits = [fid for fid, b in blob.items() if any(w in b for w in words)]
+        if not hits:
+            continue
+        seen.add(text)
+        if kind == 'gap':
+            gaps.append({'gap': text, 'facts': hits[:3]})
+        else:
+            provs = [] if owner in ('victim support', 'family liaison') else sorted({p for h in hits[:2] for p in provs_by_fact.get(h, [])})[:3]
+            steps.append({'step': text, 'owner': owner, 'why': 'Based on the recorded facts.', 'facts': hits[:3], 'provisions': provs})
+    return {'story': story, 'gaps': gaps, 'next_steps': steps, 'mode': 'Template'}
+
+def summarise(case, res, table, key, model):
+    role, owners = ROLES.get(case['domain'], ('reviewer', 'reviewer'))
+    rows = table.to_dict('records') if len(table) else []
+    provs = [x for x in rows if x['decision'] != 'reject']
+    user = ('Facts:\n' + '\n'.join(f"[{f['fact_id']}] {f['text']}" for f in res['facts']) +
+            '\n\nTimeline order: ' + ', '.join(x['fact_id'] for x in timeline(case, res['facts'])) +
+            '\n\nProvisions to check:\n' + '\n'.join(f"[{x['article_id']}] {x['provision']} (linked to {x['fact_id']}, {x['decision']})" for x in provs))
+    out, note = groq_json(key, model, SUMMARY_SYSTEM.format(role=role, owners=owners), user)
+    if isinstance(out, dict) and out.get('story'):
+        fids = {f['fact_id'] for f in res['facts']}; pids = {x['article_id'] for x in provs}
+        s = {'story': _check_items(out.get('story'), 'sentence', fids, pids),
+             'gaps': _check_items(out.get('gaps'), 'gap', fids, pids),
+             'next_steps': _check_items(out.get('next_steps'), 'step', fids, pids), 'mode': 'AI'}
+        dropped = sum(len(out.get(k) or []) for k in ('story', 'gaps', 'next_steps')) - sum(len(s[k]) for k in ('story', 'gaps', 'next_steps'))
+        s['dropped'] = dropped
+        if s['story'] and s['next_steps']:
+            return s
+    t = template_summary(case, res, table); t['note'] = note; t['dropped'] = 0
+    return t
+
+def summary_html(s):
+    e = lambda x: H.escape(str(x))
+    cite = lambda it: ' <small>[' + ', '.join(it.get('facts', []) + it.get('provisions', [])) + ']</small>'
+    story = ' '.join(e(x['sentence']) + cite(x) for x in s['story'])
+    gaps = ''.join(f"<li>{e(x['gap'])}{cite(x)}</li>" for x in s['gaps'])
+    steps = ''.join(f"<tr><td>{i}</td><td>{e(x['step'])}</td><td>{e(x.get('owner',''))}</td><td>{e(', '.join(x['facts']))}</td><td>{e(', '.join(x.get('provisions', [])))}</td></tr>"
+                    for i, x in enumerate(s['next_steps'], 1))
+    return (f"<h2>What happened</h2><p>{story}</p>" + (f"<h2>Gaps in the evidence</h2><ul>{gaps}</ul>" if gaps else '') +
+            (f"<h2>Suggested next steps</h2><table><tr><th>#</th><th>Step</th><th>Owner</th><th>Facts</th><th>Provisions</th></tr>{steps}</table>" if steps else '') +
+            "<p class='note'>Suggestions only. Whether an offence, breach or error happened is decided by the responsible authority, not by this tool.</p>")

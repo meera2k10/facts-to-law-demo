@@ -196,7 +196,7 @@ dec_key = f'dec-{key_hash}'
 if dec_key in st.session_state and len(st.session_state[dec_key]) == len(table):
     table['decision'] = st.session_state[dec_key]
 
-tab_sheet, tab_graph, tab_review = st.tabs(['📋 Fact sheet', '🕸️ Knowledge graph', '✅ Review provisions'])
+tab_story, tab_sheet, tab_graph, tab_review = st.tabs(['📖 What happened & next', '📋 Fact sheet', '🕸️ Knowledge graph', '✅ Review provisions'])
 
 # ---------------------------------------------------------------- review (built first so decisions apply everywhere)
 with tab_review:
@@ -217,6 +217,34 @@ with tab_review:
                      hide_index=True, width='stretch')
 
 fs = core.fact_sheet(case, res, table)
+
+# ---------------------------------------------------------------- story, gaps, next steps
+sum_key = f'sum-{key_hash}'
+with tab_story:
+    st.info('Suggestions only. Whether an offence, breach or error happened is decided by the police, prosecutor, '
+            'court or responsible clinician — not by this tool.', icon='ℹ️')
+    left = runs_left()
+    b1, b2 = st.columns([1, 3])
+    if b1.button('Write with AI', disabled=not (KEY and use_ai and left > 0),
+                 help='Uses one AI run. Reflects your current accept/reject decisions.'):
+        if not st.session_state.owner:
+            st.session_state.ai_runs += 1
+        with st.spinner('Writing summary and next steps...'):
+            st.session_state[sum_key] = core.summarise(case, res, table, KEY, MODEL)
+    summary = st.session_state.get(sum_key) or core.template_summary(case, res, table)
+    b2.caption(f"Written by: {'AI, checked' if summary['mode'] == 'AI' else 'template rules'}"
+               + (f" · {summary['dropped']} AI sentence(s) removed by the checks" if summary.get('dropped') else ''))
+    cite = lambda it: ' `' + ', '.join(it.get('facts', []) + it.get('provisions', [])) + '`'
+    st.markdown('#### What happened')
+    st.markdown(' '.join(x['sentence'] + cite(x) for x in summary['story']) or 'No dated facts to tell the story.')
+    if summary['gaps']:
+        st.markdown('#### Gaps in the evidence')
+        st.markdown('\n'.join(f"- {x['gap']}{cite(x)}" for x in summary['gaps']))
+    if summary['next_steps']:
+        st.markdown('#### Suggested next steps')
+        st.dataframe(pd.DataFrame([{'#': i, 'step': x['step'], 'owner': x.get('owner', ''), 'why': x.get('why', ''),
+                                    'facts': ', '.join(x['facts']), 'provisions': ', '.join(x.get('provisions', []))}
+                                   for i, x in enumerate(summary['next_steps'], 1)]), hide_index=True, width='stretch')
 
 # ---------------------------------------------------------------- fact sheet
 with tab_sheet:
@@ -260,5 +288,5 @@ with tab_graph:
         import streamlit.components.v1 as components
         components.html(html_graph, height=620)
 
-st.download_button('Download fact sheet and report (HTML)', core.report_html(cid, case, res, table, reviewer, date.today().isoformat(), fs),
+st.download_button('Download fact sheet and report (HTML)', core.report_html(cid, case, res, table, reviewer, date.today().isoformat(), fs, summary),
                    file_name=f'fact_sheet_{cid}.html', mime='text/html')
