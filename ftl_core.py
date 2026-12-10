@@ -81,7 +81,9 @@ def load_workbook_data(path):
             'headline': r['headline'], 'central': {'type': r['central_type'], 'name': r['central_name']},
             'priority': r['priority'] or 'Medium', 'due_in_days': int(float(r['due_in_days'] or 0)),
             'received_days_ago': int(float(r['received_days_ago'] or 0)), 'status': r['status'] or 'Open',
-            'laws': [l.strip() for l in r['law_ids'].split(',') if l.strip()], 'parties': {}, 'relations': {}, 'sources': {}}
+            'laws': [l.strip() for l in r['law_ids'].split(',') if l.strip()], 'parties': {}, 'relations': {}, 'sources': {},
+            'reliability': {}, 'stake': r.get('stake', ''), 'deadline': r.get('deadline', ''),
+            'eosb': (r.get('eosb_basic', ''), r.get('eosb_start', ''), r.get('eosb_end', ''))}
     for r in x['Parties'].to_dict('records'):
         if r['case_id'] in cases:
             cases[r['case_id']]['parties'][r['role']] = r['name']
@@ -89,6 +91,8 @@ def load_workbook_data(path):
     for r in x['Sources'].to_dict('records'):
         if r['case_id'] in cases:
             cases[r['case_id']]['sources'][r['source_id']] = [r['label'], r['kind'] or 'documented', r['text'], r['party_role']]
+            cases[r['case_id']]['reliability'][r['source_id']] = (r.get('reliability') or
+                                                                  ('official record' if r['kind'] == 'documented' else 'interested party'))
     laws = x['Laws'].copy()
     links = [(r['case_id'], _kw(r['keywords']), r['law_id'], r['why']) for r in x['LawLinks'].to_dict('records')]
     claims = {}
@@ -100,7 +104,13 @@ def load_workbook_data(path):
             c['rules'].append((_kw(r['keywords']), r['stance'].strip().lower(), r['reason'], r['record_needed']))
     steps = [(r['case_id'], _kw(r['keywords']), r['step'], r['owner'], r['record_needed']) for r in x['NextSteps'].to_dict('records')]
     excl = [(r['case_id'], _kw(r['keywords']), r['reason'], r['law_id']) for r in x['Exclusions'].to_dict('records')]
-    return {'cases': cases, 'laws': laws, 'links': links, 'claims': claims, 'steps': steps, 'exclusions': excl}
+    conf = [(r['case_id'], r['point'], _kw(r['side_a_keywords']), _kw(r['side_b_keywords']))
+            for r in x.get('Conflicts', pd.DataFrame(columns=['case_id', 'point', 'side_a_keywords', 'side_b_keywords'])).to_dict('records')]
+    opts = [(r['case_id'], int(float(r['option_no'] or 0)), r['option'], _kw(r['for_keywords']), _kw(r['against_keywords']), r['consequence'])
+            for r in x.get('Options', pd.DataFrame(columns=['case_id', 'option_no', 'option', 'for_keywords', 'against_keywords',
+                                                            'consequence'])).to_dict('records')]
+    return {'cases': cases, 'laws': laws, 'links': links, 'claims': claims, 'steps': steps, 'exclusions': excl,
+            'conflicts': conf, 'options': opts}
 
 def src_party(case, sid):
     v = case['sources'].get(sid, [])
@@ -188,6 +198,7 @@ def check_facts(case, data, cid, facts, opinions):
         if has_words(f.get('text', ''), JUDGEMENT):
             removed.append({**f, 'reason': 'opinion, not a fact'}); continue
         f = {**f, 'party': src_party(case, sid), 'kind': f.get('kind') if f.get('kind') in ('stated', 'documented') else case['sources'][sid][1]}
+        f['reliability'] = case.get('reliability', {}).get(sid) or ('official record' if f['kind'] == 'documented' else 'interested party')
         f['allowed'], f['excluded_reason'], f['excluded_law'] = True, '', ''
         for kw, reason, lid in excl:
             if any(k in _n(f['quote']) for k in kw):
@@ -281,8 +292,10 @@ def apply_review(res, fact_rev, link_rev):
     return facts, links
 
 # ================================================================ claims, comparison, gaps
+REL_W = {'official record': 1.0, 'independent': 1.0, 'party record': 0.75, 'interested party': 0.5}
+
 def weigh_fact(f):
-    w = 1.0 if f['kind'] == 'documented' else 0.5
+    w = REL_W.get(f.get('reliability'), 1.0 if f['kind'] == 'documented' else 0.5)
     return w * {'verified': 1.2, 'pending': 1.0, 'disputed': 0.5}.get(f['status'], 0)
 
 def claim_view(data, cid, claim_no, facts, gap_rev):
@@ -364,7 +377,7 @@ def band(x):
     return 'High' if x >= 80 else 'Medium' if x >= 55 else 'Low'
 
 def link_confidence(link, fact):
-    parts = {'match': link['match'], 'evidence': 1.0 if fact['kind'] == 'documented' else 0.55,
+    parts = {'match': link['match'], 'evidence': REL_W.get(fact.get('reliability'), 1.0 if fact['kind'] == 'documented' else 0.55),
              'verification': VER_W.get(fact['status'], 0.4), 'review': DEC_W.get(link['decision'], 0.4)}
     score = 100 * (0.30 * parts['match'] + 0.20 * parts['evidence'] + 0.30 * parts['verification'] + 0.20 * parts['review'])
     return min(95, round(score)), parts
@@ -381,8 +394,8 @@ def law_scores(data, cid, facts, links):
                          'basis': (f"Applied to keep {len(ex)} fact(s) out of the record (allowed-facts rule)." if ex
                                    else 'No usable facts linked yet.'), 'accepted': 0})
             continue
-        sc = sorted((link_confidence(l, by_key[l['fact_key']])[0] for l in ls), reverse=True)
-        score = min(95, sc[0] + min(6, 2 * (len(sc) - 1)))
+        sc = [link_confidence(l, by_key[l['fact_key']])[0] for l in ls]
+        score = min(95, round(sum(sc) / len(sc)) + min(6, 2 * (len(sc) - 1)))   # average of all links, small bonus for corroboration
         fs = [by_key[l['fact_key']] for l in ls]
         rec = sum(f['kind'] == 'documented' for f in fs); ver = sum(f['status'] == 'verified' for f in fs)
         acc = sum(l['decision'] == 'accept' for l in ls)
@@ -686,3 +699,225 @@ Confirmed as a human decision: {'yes' if so.get('confirmed') else 'no'}</p>
 <p class='note'>Synthetic demo. Law rows are plain-English summaries with real law names and article numbers; check the official text.
 Confidence scores measure how well recorded evidence supports a link, not the probability that anyone is at fault.</p>
 </body></html>"""
+
+# ================================================================ v3: brief, assessment, key facts, conflicts, EOSB, roles, options
+REL_SHORT = {'official record': 'official record', 'independent': 'independent', 'party record': 'party record', 'interested party': 'interested party'}
+
+def short_text(f, case, n=16):
+    """About n words: who/what + the quote, trimmed. The full quote stays available on hover/expander."""
+    label = case['sources'].get(f['source_id'], [''])[0]
+    words = f['quote'].split()
+    q = ' '.join(words[:n]) + (' …' if len(words) > n else '')
+    who = (f['party'] or label) if f['kind'] == 'stated' else label
+    return f"{who}: {q}"
+
+def assess(cv, facts):
+    """Evidence-based view on one claim. Not a decision. Returns verdict, confidence and a 1-2 sentence reason."""
+    by = {f['fact_id']: f for f in facts}
+    def strong(items):
+        return sum(1 for it in items for i in it['facts'][:1] if by.get(i) and by[i]['reliability'] in ('official record', 'independent'))
+    if not cv['for'] and not cv['against']:
+        return {'verdict': 'Unclear', 'confidence': 'Low', 'text': 'No recorded evidence yet.', 'icon': '⚪'}
+    lean = cv['lean_for']
+    if lean >= 70:
+        verdict, side, other = 'Most likely yes', cv['for'], cv['against']
+    elif lean <= 30:
+        verdict, side, other = 'Most likely not', cv['against'], cv['for']
+    else:
+        verdict, side, other = 'Unclear', cv['for'], cv['against']
+    s_strong, o_strong = strong(side), strong(other)
+    side_rel = {by[i]['reliability'] for it in side for i in it['facts'] if i in by}
+    only_word = verdict != 'Unclear' and side_rel and side_rel <= {'interested party'}
+    if only_word:
+        verdict = 'Unclear'
+    if verdict == 'Unclear':
+        conf = 'Low'
+    elif s_strong >= 2 and o_strong == 0 and cv['open_gaps'] <= 1:
+        conf = 'High'
+    elif s_strong >= 1:
+        conf = 'Medium'
+    else:
+        conf = 'Low'
+    rank = lambda it: -max([weigh_fact(by[i]) for i in it['facts'] if i in by] or [0])
+    because = [it['reason'].rstrip('.') for it in sorted(side, key=rank)[:2]]
+    but = [it['reason'].rstrip('.') for it in sorted(other, key=rank)[:1]]
+    settle = next((g['record'] for g in cv['gap'] if not g['received'] and g.get('record')), '')
+    txt = ('Rests only on what an interested party says. ' if only_word else '') + (('Because: ' + '; '.join(because) + '.') if because else '')
+    if but:
+        txt += ' But: ' + but[0] + '.'
+    if settle:
+        txt += f' To settle it: {settle}.'
+    icon = {'Most likely yes': '🟢', 'Most likely not': '🔴', 'Unclear': '🟠'}[verdict]
+    return {'verdict': verdict, 'confidence': conf, 'text': txt.strip(), 'icon': icon}
+
+def conflicts_view(data, cid, case, facts):
+    usable = [f for f in facts if f['usable']]
+    out = []
+    for c, point, ka, kb in data.get('conflicts', []):
+        if c != cid:
+            continue
+        a = [f for f in usable if any(k in _n(f['quote']) for k in ka)][:2]
+        b = [f for f in usable if any(k in _n(f['quote']) for k in kb)][:2]
+        if not a or not b:
+            continue
+        wa, wb = max(weigh_fact(f) for f in a), max(weigh_fact(f) for f in b)
+        stronger = 'A' if wa > wb * 1.2 else 'B' if wb > wa * 1.2 else '='
+        out.append({'point': point,
+                    'side_a': '; '.join(short_text(f, case, 14) for f in a), 'a_ids': [f['fact_id'] for f in a],
+                    'a_rel': ', '.join(sorted({f['reliability'] for f in a})),
+                    'side_b': '; '.join(short_text(f, case, 14) for f in b), 'b_ids': [f['fact_id'] for f in b],
+                    'b_rel': ', '.join(sorted({f['reliability'] for f in b})),
+                    'stronger': stronger})
+    return out
+
+def key_facts(facts, claims, conflicts, case, n=5):
+    usable = {f['fact_id']: f for f in facts if f['usable']}
+    score, why = {}, {}
+    for cv in claims:
+        for side in ('for', 'against'):
+            for it in cv[side]:
+                for i in it['facts'][:1]:
+                    if i in usable:
+                        score[i] = score.get(i, 0) + 1 + weigh_fact(usable[i])
+                        why.setdefault(i, it['reason'])
+    for c in conflicts:
+        for i in c['a_ids'] + c['b_ids']:
+            if i in usable:
+                score[i] = score.get(i, 0) + 1.5
+                why.setdefault(i, c['point'])
+    top = sorted(score, key=lambda i: -score[i])[:n]
+    return [{'id': i, 'key point': why[i], 'source': f"{usable[i]['source_id']} · {usable[i]['reliability']}",
+             'status': usable[i]['status'], 'quote': usable[i]['quote']} for i in sorted(top, key=lambda x: int(x[1:]))]
+
+def eosb_estimate(basic, start, end):
+    """Art. 51 estimate: 21 days' basic per year for the first 5 years, 30 days after, pro rata, capped at 24 months' basic."""
+    try:
+        basic = float(basic); s = pd.Timestamp(start); e = pd.Timestamp(end)
+    except Exception:
+        return None
+    years = (e - s).days / 365.0
+    if years < 1:
+        return {'years': round(years, 2), 'amount': 0.0, 'note': 'Less than one year of service: no end-of-service benefit.'}
+    daily = basic / 30
+    first = min(years, 5) * 21 * daily
+    later = max(0, years - 5) * 30 * daily
+    amt = min(first + later, 24 * basic)
+    return {'years': round(years, 2), 'daily': round(daily, 2), 'first': round(first), 'later': round(later), 'amount': round(amt),
+            'note': 'Estimate on basic wage per Art. 51 (21 days/year for 5 years, 30 days after, cap 2 years). Check the official text.'}
+
+ROLES_BY_DOMAIN = {
+ 'court': {"Customer's lawyer": ["lawyer", "representative", "customer"], 'Judge / case officer': ['court', 'case officer', 'expert', 'mohre'],
+           'Investigator': ['officer', 'investigator', 'bank', 'e-crime']},
+ 'hospital': {'Quality & patient-safety lead': ['quality', 'patient-safety', 'committee', 'informatics', 'engineering', 'infection'],
+              'Treating doctor / nurse': ['doctor', 'nurse', 'pharmacist', 'family', 'liaison'],
+              'HR / operations manager': ['hr', 'manager', 'director', 'cssd', 'education']},
+}
+
+def order_steps(steps, domain, role):
+    kws = ROLES_BY_DOMAIN.get(domain, {}).get(role, [])
+    mine = lambda s: any(k in s['owner'].lower() for k in kws)
+    return sorted(steps, key=lambda s: (not mine(s),)), [s for s in steps if mine(s)]
+
+def options_view(data, cid, facts):
+    usable = [f for f in facts if f['usable']]
+    out = []
+    for c, no, opt, kf, ka, cons in data.get('options', []):
+        if c != cid:
+            continue
+        fs = [f for f in usable if kf and any(k in _n(f['quote']) for k in kf)]
+        ag = [f for f in usable if ka and any(k in _n(f['quote']) for k in ka)]
+        wf, wa = sum(weigh_fact(f) for f in fs), sum(weigh_fact(f) for f in ag)
+        fit = 'Strong' if wf >= 1.8 and wa < 0.6 else 'Moderate' if wf > wa else 'Weak'
+        out.append({'no': no, 'option': opt, 'facts for': ', '.join(f['fact_id'] for f in fs) or '—',
+                    'facts against': ', '.join(f['fact_id'] for f in ag) or '—', 'evidence fit': fit, 'consequence': cons})
+    return sorted(out, key=lambda o: o['no'])
+
+def disputed_points(claims, conflicts):
+    pts = [c['point'] for c in conflicts]
+    if not pts:
+        pts = [cv['claim'].rstrip('.') for cv in claims if cv['for'] and cv['against']]
+    return pts
+
+def brief(case, facts, claims, conflicts, steps, role):
+    usable = [f for f in facts if f['usable']]
+    gaps = [g for cv in claims for g in cv['gap'] if not g['received'] and g.get('record')]
+    seen, missing = set(), []
+    for g in gaps:
+        if g['record'] not in seen:
+            seen.add(g['record']); missing.append(g['record'])
+    ordered, mine = order_steps(steps, case['domain'], role)
+    return {'happened': case['headline'], 'disputed': disputed_points(claims, conflicts)[:3], 'missing': missing[:3],
+            'stake': case.get('stake', ''), 'deadline': case.get('deadline', ''),
+            'next': (mine or ordered)[:2], 'counts': (len(usable), sum(f['kind'] == 'documented' for f in usable))}
+
+ASSESS_SYSTEM = """You give a careful, evidence-based view for a reviewer on each claim. It is an assessment of the evidence, not a decision.
+Output JSON: {"assessments": [{"claim_no": 1, "verdict": "Most likely yes"|"Most likely not"|"Unclear", "confidence": "High"|"Medium"|"Low",
+"text": "one or two short sentences citing fact ids in brackets"}]}
+Weigh official records and independent sources above interested parties. Never say anyone is guilty, liable, negligent, lying or at
+fault, and never call anything proven. Use only the facts given."""
+
+def ai_assess(claims, facts, key, model):
+    usable = [f for f in facts if f['usable']]
+    user = ('Claims:\n' + '\n'.join(f"{c['claim_no']}. {c['claim']}" for c in claims) + '\n\nFacts:\n' +
+            '\n'.join(f"[{f['fact_id']}] ({f['reliability']}, {f['status']}) {f['quote']}" for f in usable))
+    out, note = groq_json(key, model, ASSESS_SYSTEM, user)
+    if not isinstance(out, dict):
+        return None, note
+    ok = {}
+    ids = {f['fact_id'] for f in usable}
+    for a in out.get('assessments') or []:
+        t = str(a.get('text', ''))
+        cited = re.findall(r'F\d+', t)
+        if has_words(t, VERDICT_WORDS) or not cited or any(c not in ids for c in cited):
+            continue
+        v = a.get('verdict') if a.get('verdict') in ('Most likely yes', 'Most likely not', 'Unclear') else 'Unclear'
+        ok[int(a.get('claim_no', 0))] = {'verdict': v, 'confidence': a.get('confidence') if a.get('confidence') in ('High', 'Medium', 'Low') else 'Low',
+                                         'text': t, 'icon': {'Most likely yes': '🟢', 'Most likely not': '🔴', 'Unclear': '🟠'}[v], 'by': 'AI'}
+    return (ok, 'ok') if ok else (None, 'no usable assessments')
+
+def brief_html(b, assessments, claims, conflicts):
+    e = lambda x: H.escape(str(x))
+    a = ''.join(f"<li>{assessments[c['claim_no']]['icon']} <b>{e(c['claim'])}</b> — {e(assessments[c['claim_no']]['verdict'])} "
+                f"({e(assessments[c['claim_no']]['confidence'])} confidence). {e(assessments[c['claim_no']]['text'])}</li>" for c in claims)
+    k = ''.join(f"<li><b>{e(c['point'])}</b>: {e(c['side_a'])} <i>vs</i> {e(c['side_b'])}</li>" for c in conflicts)
+    return (f"<h2>Case brief</h2><p><b>What happened:</b> {e(b['happened'])}<br><b>Disputed:</b> {e('; '.join(b['disputed']) or 'nothing major')}<br>"
+            f"<b>Missing:</b> {e('; '.join(b['missing']) or 'no open records')}<br><b>At stake:</b> {e(b['stake'])}<br><b>Deadline:</b> {e(b['deadline'])}</p>"
+            f"<h2>Assessment of the evidence (not a decision)</h2><ul>{a}</ul>" + (f"<h2>Key conflicts</h2><ul>{k}</ul>" if k else ''))
+
+def report_v3(cid, case, data, facts, links, claims, laws, steps, ready, b, assessments, conflicts, options, chosen, signoff, audit, today, role):
+    e = lambda x: H.escape(str(x))
+    usable = [f for f in facts if f['usable']]
+    final = [f for f in usable if f['status'] == 'verified']
+    kf = key_facts(facts, claims, conflicts, case)
+    rows_k = ''.join(f"<tr><td>{k['id']}</td><td>{e(k['key point'])}</td><td>{e(k['source'])}</td><td>{k['status']}</td></tr>" for k in kf)
+    rows_f = ''.join(f"<tr><td>{f['fact_id']}</td><td>{f['status']}</td><td>{e(f['reliability'])}</td><td>{e(short_text(f, case, 20))}</td></tr>" for f in usable)
+    rows_l = ''.join(f"<tr><td>{e(r['law'])}</td><td>{(str(r['confidence']) + '%') if r['confidence'] is not None else 'n/a'} ({r['band']})</td>"
+                     f"<td>{e(r['facts'])}</td></tr>" for r in laws)
+    rows_o = ''.join(f"<tr><td>{'✔' if o['option'] in chosen else ''}</td><td>{e(o['option'])}</td><td>{o['evidence fit']}</td>"
+                     f"<td>{e(o['facts for'])}</td><td>{e(o['facts against'])}</td><td>{e(o['consequence'])}</td></tr>" for o in options)
+    rows_s = ''.join(f"<li>{e(s['step'])} — <i>{e(s['owner'])}</i>{(' · needs ' + e(s['record needed'])) if s['record needed'] else ''}</li>" for s in steps[:6])
+    rows_a = ''.join(f"<tr><td>{e(a['time'])}</td><td>{e(a['who'])}</td><td>{e(a['what'])}</td></tr>" for a in audit)
+    ev = ''
+    if case['domain'] == 'hospital' and case['central']['type'] == 'Patient':
+        ev = ('<h2>Evidence report for doctors (records, time order)</h2><table><tr><th>When</th><th>Record</th><th>Fact</th></tr>' +
+              ''.join(f"<tr><td>{r['when']}</td><td>{r['source']}</td><td>{e(r['fact'])}</td></tr>" for r in clinical_evidence(case, facts)) + '</table>')
+    so = signoff or {}
+    return f"""<!DOCTYPE html><html><head><meta charset='utf-8'><title>{cid} decision record</title><style>
+body{{font-family:system-ui,Arial;max-width:1000px;margin:24px auto;padding:0 16px;color:#222;line-height:1.5}}
+table{{border-collapse:collapse;width:100%;margin:8px 0 18px}}td,th{{border:1px solid #ccc;padding:6px;vertical-align:top;font-size:14px}}
+th{{background:#f3f3f3;text-align:left}}.final{{background:#EEEDFE;padding:12px;border-radius:6px;font-weight:600}}.note{{color:#666;font-size:13px}}</style></head><body>
+<h1>{cid}: {e(case['title'])}</h1>
+<p>{e(case['type'])} · {e(case['central']['type'])}: {e(case['central']['name'])} · priority {e(case['priority'])} · prepared for: {e(role)} · {today}</p>
+<p class='final'>{HUMAN_FINAL}</p>
+{brief_html(b, assessments, claims, conflicts)}
+<h2>Readiness to close: {ready[0]}%</h2><p class='note'>{e(', '.join(f'{k} {v}%' for k, v in ready[1].items()))}</p>
+<h2>Key facts</h2><table><tr><th>ID</th><th>Key point</th><th>Source · reliability</th><th>Status</th></tr>{rows_k}</table>
+<h2>Decision options</h2><table><tr><th>Chosen</th><th>Option</th><th>Evidence fit</th><th>Facts for</th><th>Facts against</th><th>Consequence</th></tr>{rows_o}</table>
+<h2>Reviewer decision</h2><p>Reviewer: {e(so.get('reviewer', ''))}<br>Decision and reasons: {e(so.get('decision', 'not yet recorded'))}<br>
+Confirmed as a human decision: {'yes' if so.get('confirmed') else 'no'}</p>
+<h2>Laws and confidence</h2><table><tr><th>Law / policy</th><th>Confidence</th><th>Facts</th></tr>{rows_l}</table>
+<h2>Next steps</h2><ul>{rows_s}</ul>{ev}
+<h2>All usable facts ({len(final)} verified of {len(usable)})</h2><table><tr><th>ID</th><th>Status</th><th>Reliability</th><th>Fact (short)</th></tr>{rows_f}</table>
+<h2>Audit trail</h2><table><tr><th>Time</th><th>Who</th><th>Change</th></tr>{rows_a}</table>
+<p class='note'>Synthetic demo. Law rows are plain-English summaries with real law names and article numbers; check the official text.
+The assessment weighs recorded evidence; it is not a finding of fact or law. Confidence scores are not probabilities of fault.</p></body></html>"""
