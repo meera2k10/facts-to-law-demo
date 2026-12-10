@@ -8,6 +8,17 @@ Open **🎙️ Add a statement by voice**. Choose the spoken language and who is
 * Each transcription uses one of the visitor's 5 AI runs.
 * The browser asks for microphone permission the first time.
 
+## AI run limit and presenter code
+Add these to the app's Secrets in share.streamlit.io (App settings → Secrets):
+```
+GROQ_API_KEY = "gsk_..."
+OWNER_CODE = "a-private-code-only-you-know"
+DEMO_AI_RUNS = 15
+```
+* Visitors get `DEMO_AI_RUNS` AI runs per session (each case run or voice transcription counts as one). Repeating an identical run costs nothing.
+* Typing the presenter code in the sidebar removes the limit for your session.
+* Reloading the page starts a new session.
+
 ## Files to upload to GitHub
 `app.py`, `ftl_core.py`, `law_library_demo.csv`, `requirements.txt`, `.gitignore`, `.streamlit/config.toml`
 

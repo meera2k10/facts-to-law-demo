@@ -14,7 +14,6 @@ st.markdown("""<style>
 footer, [data-testid="stStatusWidget"], .viewerBadge_container__1QSob, [class*="viewerBadge"] {display:none !important; visibility:hidden !important;}
 </style>""", unsafe_allow_html=True)
 
-MAX_AI_RUNS = 5          # per visitor session, protects the free Groq quota
 MAX_CHARS = 1500         # per source text box
 
 def secret(name, default=None):
@@ -24,6 +23,8 @@ def secret(name, default=None):
         return os.environ.get(name, default)
 
 KEY = secret('GROQ_API_KEY')
+MAX_AI_RUNS = int(secret('DEMO_AI_RUNS', 15))   # per visitor session, protects the free Groq quota
+OWNER_CODE = secret('OWNER_CODE')                 # presenter code: unlimited runs
 MODEL = secret('GROQ_MODEL', core.DEFAULT_MODEL)
 LAW = core.load_library(os.path.join(os.path.dirname(__file__), 'law_library_demo.csv'))
 
@@ -32,6 +33,11 @@ def cached_run(case_json, use_ai):
     return core.run_case(json.loads(case_json), LAW, KEY if use_ai else None, MODEL)
 
 st.session_state.setdefault('ai_runs', 0)
+st.session_state.setdefault('runs_done', set())   # identical repeat runs are free (served from cache)
+st.session_state.setdefault('owner', False)
+
+def runs_left():
+    return 10**6 if st.session_state.owner else MAX_AI_RUNS - st.session_state.ai_runs
 st.session_state.setdefault('extra', {})        # voice sources added per case
 st.session_state.setdefault('voice_draft', None)
 MAX_AUDIO_MB = 10
@@ -49,9 +55,21 @@ st.warning('**Demo only.** All cases and all law/policy texts here are synthetic
 with st.sidebar:
     st.subheader('Settings')
     cid = st.radio('Demo case', list(core.CASES), format_func=lambda c: core.CASES[c]['title'])
-    ai_left = MAX_AI_RUNS - st.session_state.ai_runs
+    ai_left = runs_left()
     use_ai = st.toggle('Use AI', value=bool(KEY) and ai_left > 0, disabled=not KEY or ai_left <= 0)
-    st.caption(f'AI runs left this session: {max(ai_left, 0)}' if KEY else 'AI not configured: template mode.')
+    if not KEY:
+        st.caption('AI not configured: template mode.')
+    elif st.session_state.owner:
+        st.caption('Presenter mode: unlimited AI runs.')
+    else:
+        st.caption(f'AI runs left this session: {max(ai_left, 0)} of {MAX_AI_RUNS}')
+    if OWNER_CODE and not st.session_state.owner:
+        code = st.text_input('Presenter code', type='password', help='For the presenter only. Removes the run limit.')
+        if code:
+            if code == OWNER_CODE:
+                st.session_state.owner = True; st.rerun()
+            else:
+                st.caption('Code not recognised.')
     reviewer = st.text_input('Reviewer name', 'Demo reviewer')
     st.divider()
     st.markdown('**How it works**\n1. Record facts with exact quotes\n2. Set aside opinions\n3. Build fact sheet and graph\n'
@@ -94,13 +112,14 @@ with st.expander('🎙️ Add a statement by voice — Arabic or English', expan
         audio = rec.audio_input('Record now', key=f'v-rec-{cid}')
         upload = up.file_uploader('…or upload a recording', type=['wav', 'mp3', 'm4a', 'ogg', 'webm', 'mp4'], key=f'v-up-{cid}')
         clip = upload or audio
-        left = MAX_AI_RUNS - st.session_state.ai_runs
+        left = runs_left()
         if st.button('Transcribe and translate', disabled=clip is None or left <= 0):
             data = clip.getvalue()
             if len(data) > MAX_AUDIO_MB * 1024 * 1024:
                 st.error(f'Recording is larger than {MAX_AUDIO_MB} MB. Use a shorter clip.')
             else:
-                st.session_state.ai_runs += 1
+                if not st.session_state.owner:
+                    st.session_state.ai_runs += 1
                 with st.spinner('Transcribing...'):
                     text, note = core.groq_transcribe(KEY, data, getattr(clip, 'name', 'speech.wav'), lang)
                 if not text:
@@ -112,7 +131,7 @@ with st.expander('🎙️ Add a statement by voice — Arabic or English', expan
                     st.session_state.voice_draft = {'cid': cid, 'lang': lang, 'original': text, 'translation': tr or '',
                                                     'note': note2, 'who': who, 'label': vlabel}
         if left <= 0:
-            st.caption('No AI runs left this session.')
+            st.caption('No AI runs left this session. Reload the page to start a new session, or enter the presenter code in the sidebar.')
 
         d = st.session_state.voice_draft
         if d and d['cid'] == cid:
@@ -145,8 +164,10 @@ with st.expander('🎙️ Add a statement by voice — Arabic or English', expan
 
 if st.button('Record facts and build the fact sheet', type='primary'):
     case_json = json.dumps(case, sort_keys=True)
-    if use_ai:
+    run_id = hashlib.md5((case_json + str(use_ai)).encode()).hexdigest()
+    if use_ai and run_id not in st.session_state.runs_done and not st.session_state.owner:
         st.session_state.ai_runs += 1
+    st.session_state.runs_done.add(run_id)
     with st.spinner('Working...'):
         st.session_state['result'] = (cid, case_json, cached_run(case_json, use_ai))
 
