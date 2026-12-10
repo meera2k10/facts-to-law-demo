@@ -1,0 +1,13 @@
+article_id,domain,law_name,article_no,heading,text,source_url,as_of,official
+DEMO-LAB-1,court,Demo Labour Law,1,Payment of wages,"The employer pays the agreed wage on its due date, through the approved wage payment system, and keeps proof of payment.",,2026-12-10,False
+DEMO-LAB-2,court,Demo Labour Law,2,Deductions from wages,"The employer may deduct from wages only in the cases the law lists, such as recovering a loan or the value of damaged property, and within a set limit.",,2026-12-10,False
+DEMO-LAB-3,court,Demo Labour Law,3,Notice period,Either party may end an unlimited contract by giving written notice of the agreed period; the worker is paid in full during notice.,,2026-12-10,False
+DEMO-LAB-4,court,Demo Labour Law,4,End-of-service gratuity,A worker who completes one year or more is entitled to an end-of-service gratuity calculated on the basic wage for each year of service.,,2026-12-10,False
+DEMO-LAB-5,court,Demo Labour Law,5,Settlement on termination,On the end of the contract the employer pays all wages and dues owed to the worker within a set number of days.,,2026-12-10,False
+DEMO-LAB-6,court,Demo Labour Law,6,Return of employer property,The worker returns the tools and property of the employer in their possession at the end of the contract.,,2026-12-10,False
+DEMO-EVD-1,court,Demo Evidence Rules,1,Burden of proof,"The party who claims payment was made must prove the payment, for example with a receipt or bank record.",,2026-12-10,False
+DEMO-POL-1,hospital,Demo Hospital Policy: Falls Prevention,1,Fall risk assessment,Assess fall risk on admission and reassess every shift and after any change in condition; a high score requires a falls care plan.,,2026-12-10,False
+DEMO-POL-2,hospital,Demo Hospital Policy: Falls Prevention,2,Environment safety,"For high-risk patients keep the call bell within reach, the bed at the lowest height, and toileting help offered regularly.",,2026-12-10,False
+DEMO-POL-3,hospital,Demo Hospital Policy: Incident Reporting,1,Reporting a patient incident,Staff report any patient incident in the incident system before the end of the shift.,,2026-12-10,False
+DEMO-POL-4,hospital,Demo Hospital Policy: Post-fall care,1,Medical review after a fall,A doctor reviews the patient after a fall within one hour and orders imaging if injury is suspected.,,2026-12-10,False
+DEMO-POL-5,hospital,Demo Hospital Policy: Open Disclosure,1,Informing the family,"The patient and, with consent, the family are told about an incident causing harm as soon as practical and within 24 hours.",,2026-12-10,False
