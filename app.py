@@ -6,12 +6,12 @@ import pandas as pd
 import streamlit as st
 import ftl_core as core
 
-st.set_page_config(page_title='Facts-to-Law demo', page_icon='⚖️', layout='wide', menu_items={})
+st.set_page_config(page_title='Facts-to-Law demo', page_icon='⚖️', layout='wide', initial_sidebar_state='expanded', menu_items={})
 
 # Hide the developer menu, toolbar, deploy button and footer for visitors.
 st.markdown("""<style>
-#MainMenu, header [data-testid="stToolbar"], [data-testid="stDecoration"], .stDeployButton,
-footer, [data-testid="stStatusWidget"], .viewerBadge_container__1QSob, [class*="viewerBadge"] {display:none !important; visibility:hidden !important;}
+#MainMenu, [data-testid="stMainMenu"], [data-testid="stDecoration"], .stDeployButton, [data-testid="stAppDeployButton"],
+footer, .viewerBadge_container__1QSob, [class*="viewerBadge"] {display:none !important; visibility:hidden !important;}
 </style>""", unsafe_allow_html=True)
 
 MAX_CHARS = 1500         # per source text box
@@ -54,7 +54,6 @@ st.warning('**Demo only.** All cases and all law/policy texts here are synthetic
 
 with st.sidebar:
     st.subheader('Settings')
-    cid = st.radio('Demo case', list(core.CASES), format_func=lambda c: core.CASES[c]['title'])
     ai_left = runs_left()
     use_ai = st.toggle('Use AI', value=bool(KEY) and ai_left > 0, disabled=not KEY or ai_left <= 0)
     if not KEY:
@@ -74,6 +73,12 @@ with st.sidebar:
     st.divider()
     st.markdown('**How it works**\n1. Record facts with exact quotes\n2. Set aside opinions\n3. Build fact sheet and graph\n'
                 '4. Search the provision library\n5. AI suggests provisions, checked\n6. Human accepts or rejects')
+
+# ---------------------------------------------------------------- choose the use case (main page, always visible)
+CASE_ICONS = {'police': '🚓 Police', 'court': '⚖️ Court', 'hospital': '🏥 Hospital'}
+cid = st.radio('Choose a use case', list(core.CASES), horizontal=True, key='case-pick',
+               format_func=lambda c: CASE_ICONS.get(core.CASES[c]['domain'], c))
+st.caption(core.CASES[cid]['title'])
 
 # ---------------------------------------------------------------- sources
 case = copy.deepcopy(core.CASES[cid])
