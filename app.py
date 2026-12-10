@@ -1,11 +1,18 @@
 """Streamlit front end for the EvidenceBound Facts-to-Law demo.
-Deploy free on Streamlit Community Cloud; put GROQ_API_KEY in the app's Secrets, never in the code."""
+Deploy on Streamlit Community Cloud from a PRIVATE GitHub repo; put GROQ_API_KEY in the app's Secrets."""
 import os, copy, json, hashlib
 from datetime import date
+import pandas as pd
 import streamlit as st
 import ftl_core as core
 
-st.set_page_config(page_title='Facts-to-Law demo', page_icon='⚖️', layout='wide')
+st.set_page_config(page_title='Facts-to-Law demo', page_icon='⚖️', layout='wide', menu_items={})
+
+# Hide the developer menu, toolbar, deploy button and footer for visitors.
+st.markdown("""<style>
+#MainMenu, header [data-testid="stToolbar"], [data-testid="stDecoration"], .stDeployButton,
+footer, [data-testid="stStatusWidget"], .viewerBadge_container__1QSob, [class*="viewerBadge"] {display:none !important; visibility:hidden !important;}
+</style>""", unsafe_allow_html=True)
 
 MAX_AI_RUNS = 5          # per visitor session, protects the free Groq quota
 MAX_CHARS = 1500         # per source text box
@@ -22,39 +29,121 @@ LAW = core.load_library(os.path.join(os.path.dirname(__file__), 'law_library_dem
 
 @st.cache_data(show_spinner=False, max_entries=200)
 def cached_run(case_json, use_ai):
-    case = json.loads(case_json)
-    return core.run_case(case, LAW, KEY if use_ai else None, MODEL)
+    return core.run_case(json.loads(case_json), LAW, KEY if use_ai else None, MODEL)
 
 st.session_state.setdefault('ai_runs', 0)
+st.session_state.setdefault('extra', {})        # voice sources added per case
+st.session_state.setdefault('voice_draft', None)
+MAX_AUDIO_MB = 10
 
-# ---------------------------------------------------------------- header
+def rtl(text):
+    import html as _h
+    return f"<div dir='rtl' style='text-align:right;font-size:16px;line-height:1.8;padding:8px 12px;border:1px solid #ddd;border-radius:8px'>{_h.escape(text)}</div>"
+
+# ---------------------------------------------------------------- header + sidebar
 st.title('⚖️ EvidenceBound Facts-to-Law')
-st.caption('Records facts only, then suggests which provisions a human reviewer should read. It never decides fault.')
+st.caption('Records facts only, builds a case fact sheet and graph, then suggests provisions for a human to check. It never decides fault.')
 st.warning('**Demo only.** All cases and all law/policy texts here are synthetic, not UAE law. '
-           'Do not paste real names, court records or patient data — text is sent to a third-party AI service.', icon='⚠️')
+           'Do not paste real names, police, court or patient records — text is sent to a third-party AI service.', icon='⚠️')
 
 with st.sidebar:
     st.subheader('Settings')
     cid = st.radio('Demo case', list(core.CASES), format_func=lambda c: core.CASES[c]['title'])
     ai_left = MAX_AI_RUNS - st.session_state.ai_runs
-    use_ai = st.toggle('Use Groq AI', value=bool(KEY) and ai_left > 0, disabled=not KEY or ai_left <= 0)
-    st.caption(f"Model: `{MODEL}`" if KEY else 'No Groq key set: template mode.')
-    st.caption(f'AI runs left this session: {max(ai_left, 0)}')
+    use_ai = st.toggle('Use AI', value=bool(KEY) and ai_left > 0, disabled=not KEY or ai_left <= 0)
+    st.caption(f'AI runs left this session: {max(ai_left, 0)}' if KEY else 'AI not configured: template mode.')
     reviewer = st.text_input('Reviewer name', 'Demo reviewer')
     st.divider()
-    st.markdown('**How it works**\n1. Extract facts with exact quotes\n2. Remove opinions and ungrounded facts\n'
-                '3. Search the provision library\n4. AI links facts to retrieved provisions only\n'
-                '5. Reject invented or judgemental links\n6. Human accepts or rejects')
+    st.markdown('**How it works**\n1. Record facts with exact quotes\n2. Set aside opinions\n3. Build fact sheet and graph\n'
+                '4. Search the provision library\n5. AI suggests provisions, checked\n6. Human accepts or rejects')
 
 # ---------------------------------------------------------------- sources
 case = copy.deepcopy(core.CASES[cid])
+extra = st.session_state.extra.setdefault(cid, {})
+case['sources'].update(copy.deepcopy(extra))
+
 st.subheader('1. Case documents')
 cols = st.columns(2)
-for i, (sid, (label, kind, text)) in enumerate(case['sources'].items()):
+for i, (sid, v) in enumerate(case['sources'].items()):
+    by = f" · from {v[3]}" if len(v) > 3 and v[3] else ''
+    meta = v[4] if len(v) > 4 else None
     with cols[i % 2]:
-        case['sources'][sid][2] = st.text_area(f'{sid} · {label} ({kind})', text, height=130, max_chars=MAX_CHARS, key=f'{cid}-{sid}')
+        label = f'{sid} · {v[0]} ({v[1]}){by}' + (' · 🎙️ voice' if meta else '')
+        case['sources'][sid][2] = st.text_area(label, v[2], height=130, max_chars=MAX_CHARS, key=f'{cid}-{sid}')
+        if meta:
+            if meta['lang'] == 'ar':
+                st.caption('Original spoken Arabic (kept as evidence):'); st.markdown(rtl(meta['original']), unsafe_allow_html=True)
+            else:
+                st.caption('Arabic translation (for Arabic readers):'); st.markdown(rtl(meta['translation']), unsafe_allow_html=True)
+            if st.button(f'Remove {sid}', key=f'rm-{cid}-{sid}'):
+                extra.pop(sid, None); st.session_state.pop('result', None); st.rerun()
 
-if st.button('Record facts and find provisions', type='primary'):
+# ---------------------------------------------------------------- voice statement
+with st.expander('🎙️ Add a statement by voice — Arabic or English', expanded=False):
+    if not KEY:
+        st.info('Voice needs the AI to be configured.')
+    else:
+        st.caption('Speak or upload a short statement (synthetic demo content only). It is transcribed in the spoken language, '
+                   'translated into the other language, and you check both before adding it.')
+        v1, v2, v3 = st.columns(3)
+        lang = v1.radio('Spoken language', ['ar', 'en'], format_func=lambda x: core.LANGS[x], horizontal=True, key='v-lang')
+        roles = list(case.get('parties', {})) + ['Other']
+        who = v2.selectbox('Who is speaking', roles, key='v-who')
+        vlabel = v3.text_input('Source name', f'{who} voice statement', key='v-label')
+        rec, up = st.columns(2)
+        audio = rec.audio_input('Record now', key=f'v-rec-{cid}')
+        upload = up.file_uploader('…or upload a recording', type=['wav', 'mp3', 'm4a', 'ogg', 'webm', 'mp4'], key=f'v-up-{cid}')
+        clip = upload or audio
+        left = MAX_AI_RUNS - st.session_state.ai_runs
+        if st.button('Transcribe and translate', disabled=clip is None or left <= 0):
+            data = clip.getvalue()
+            if len(data) > MAX_AUDIO_MB * 1024 * 1024:
+                st.error(f'Recording is larger than {MAX_AUDIO_MB} MB. Use a shorter clip.')
+            else:
+                st.session_state.ai_runs += 1
+                with st.spinner('Transcribing...'):
+                    text, note = core.groq_transcribe(KEY, data, getattr(clip, 'name', 'speech.wav'), lang)
+                if not text:
+                    st.error(f'Could not transcribe: {note}.')
+                else:
+                    other = 'en' if lang == 'ar' else 'ar'
+                    with st.spinner('Translating...'):
+                        tr, note2 = core.translate(KEY, MODEL, text, lang, other)
+                    st.session_state.voice_draft = {'cid': cid, 'lang': lang, 'original': text, 'translation': tr or '',
+                                                    'note': note2, 'who': who, 'label': vlabel}
+        if left <= 0:
+            st.caption('No AI runs left this session.')
+
+        d = st.session_state.voice_draft
+        if d and d['cid'] == cid:
+            other = 'en' if d['lang'] == 'ar' else 'ar'
+            if not d['translation']:
+                st.warning(f"Translation failed ({d['note']}). You can type it below.")
+            o, t = st.columns(2)
+            d['original'] = o.text_area(f"Transcript ({core.LANGS[d['lang']]})", d['original'], height=150, key='v-orig')
+            d['translation'] = t.text_area(f"Translation ({core.LANGS[other]})", d['translation'], height=150, key='v-tr')
+            if d['lang'] == 'ar' and d['original']:
+                o.markdown(rtl(d['original']), unsafe_allow_html=True)
+            if other == 'ar' and d['translation']:
+                t.markdown(rtl(d['translation']), unsafe_allow_html=True)
+            ok = st.checkbox('I have checked the transcript and the translation against the recording.', key='v-ok')
+            if st.button('Add as a source', type='primary', disabled=not ok):
+                english = d['original'] if d['lang'] == 'en' else d['translation']
+                if not english.strip():
+                    st.error('An English version is needed to record facts. Add the translation first.')
+                else:
+                    n = len(case['sources']) + 1
+                    while f'S{n}' in case['sources']:
+                        n += 1
+                    party = d['who'] if d['who'] != 'Other' else ''
+                    extra[f'S{n}'] = [d['label'], 'stated', english.strip()[:MAX_CHARS], party,
+                                      {'lang': d['lang'], 'original': d['original'].strip(),
+                                       'translation': d['translation'].strip()}]
+                    st.session_state.voice_draft = None
+                    st.session_state.pop('result', None)
+                    st.rerun()
+
+if st.button('Record facts and build the fact sheet', type='primary'):
     case_json = json.dumps(case, sort_keys=True)
     if use_ai:
         st.session_state.ai_runs += 1
@@ -68,32 +157,82 @@ if not res_state or res_state[0] != cid:
 
 _, case_json, res = res_state
 case = json.loads(case_json)
-st.caption(f"Facts: **{res['modes']['facts']}** · Links: **{res['modes']['links']}**")
+key_hash = hashlib.md5(case_json.encode()).hexdigest()
+st.caption(f"Mode: {'AI' if res['modes']['facts'] == 'Groq' else 'template'}")
 
-# ---------------------------------------------------------------- results
-st.subheader('2. Recorded facts')
-c1, c2, c3 = st.columns(3)
-c1.metric('Facts kept', len(res['facts'])); c2.metric('Removed', len(res['removed'])); c3.metric('Links rejected by checks', len(res['bad_links']))
-st.dataframe([{k: f[k] for k in ('fact_id', 'kind', 'source_id', 'text')} for f in res['facts']], hide_index=True, width='stretch')
-if res['removed']:
-    with st.expander(f"Removed as opinion or ungrounded ({len(res['removed'])})", expanded=True):
-        st.dataframe([{'source': r.get('source_id'), 'text': r.get('quote') or r.get('text'), 'reason': r['reason']} for r in res['removed']],
+c1, c2, c3, c4 = st.columns(4)
+c1.metric('Facts recorded', len(res['facts'])); c2.metric('Opinions set aside', len(res['removed']))
+c3.metric('Provisions to check', len(res['links'])); c4.metric('AI links rejected by checks', len(res['bad_links']))
+
+# Review decisions live in session state so every tab uses the same ones.
+table = core.link_table(res, LAW)
+dec_key = f'dec-{key_hash}'
+if dec_key in st.session_state and len(st.session_state[dec_key]) == len(table):
+    table['decision'] = st.session_state[dec_key]
+
+tab_sheet, tab_graph, tab_review = st.tabs(['📋 Fact sheet', '🕸️ Knowledge graph', '✅ Review provisions'])
+
+# ---------------------------------------------------------------- review (built first so decisions apply everywhere)
+with tab_review:
+    st.caption('Set each suggestion to accept or reject. Nothing counts as accepted until a reviewer says so.')
+    if table.empty:
+        st.write('No provisions matched.')
+    else:
+        edited = st.data_editor(table, hide_index=True, width='stretch', disabled=[c for c in table.columns if c != 'decision'],
+                                column_config={'decision': st.column_config.SelectboxColumn('decision', options=['pending', 'accept', 'reject'])},
+                                key=f'review-{key_hash}')
+        st.session_state[dec_key] = list(edited['decision'])
+        table = edited
+    if res['bad_links']:
+        with st.expander(f"AI suggestions rejected by the citation check ({len(res['bad_links'])})"):
+            st.dataframe(pd.DataFrame(res['bad_links']), width='stretch')
+    with st.expander('Provision library used'):
+        st.dataframe(LAW[LAW['domain'] == case['domain']][['article_id', 'law_name', 'article_no', 'heading', 'text', 'official']],
                      hide_index=True, width='stretch')
 
-st.subheader('3. Candidate provisions — your review')
-table = core.link_table(res, LAW)
-if table.empty:
-    st.write('No provisions matched.'); st.stop()
-edited = st.data_editor(table, hide_index=True, width='stretch', disabled=[c for c in table.columns if c != 'decision'],
-                        column_config={'decision': st.column_config.SelectboxColumn('decision', options=['pending', 'accept', 'reject'])},
-                        key=f'review-{hashlib.md5(case_json.encode()).hexdigest()}')
-if res['bad_links']:
-    with st.expander(f"AI links rejected by the citation check ({len(res['bad_links'])})"):
-        st.dataframe(res['bad_links'], width='stretch')
+fs = core.fact_sheet(case, res, table)
 
-with st.expander('Provision library used'):
-    st.dataframe(LAW[LAW['domain'] == case['domain']][['article_id', 'law_name', 'article_no', 'heading', 'text', 'official']],
-                 hide_index=True, width='stretch')
+# ---------------------------------------------------------------- fact sheet
+with tab_sheet:
+    st.markdown(f"### {cid}: {case['title']}")
+    st.markdown('**Parties**')
+    st.dataframe(pd.DataFrame([{'role': p['role'], 'name': p['name'], 'gave sources': ', '.join(p['sources']) or '—',
+                                'facts': ', '.join(p['facts']) or '—'} for p in fs['parties']]), hide_index=True, width='stretch')
+    st.markdown('**Timeline**')
+    if fs['timeline']:
+        st.dataframe(pd.DataFrame(fs['timeline'])[['when', 'fact', 'source', 'kind']], hide_index=True, width='stretch')
+    else:
+        st.write('No dated facts.')
+    a, b = st.columns(2)
+    with a:
+        st.markdown('**What people say** (stated)')
+        st.dataframe(pd.DataFrame([{'id': f['fact_id'], 'fact': f['text'], 'source': f['source_id']} for f in fs['stated']]),
+                     hide_index=True, width='stretch')
+    with b:
+        st.markdown('**What records show** (documented)')
+        st.dataframe(pd.DataFrame([{'id': f['fact_id'], 'fact': f['text'], 'source': f['source_id']} for f in fs['documented']]),
+                     hide_index=True, width='stretch')
+    st.markdown('**Evidence**')
+    st.dataframe(pd.DataFrame([{'id': e['id'], 'item': e['label'], 'kind': e['kind'], 'from': e['from'], 'facts': ', '.join(e['facts'])}
+                               for e in fs['evidence']]), hide_index=True, width='stretch')
+    if fs['removed']:
+        st.markdown('**Set aside as opinion or ungrounded** — not part of the record')
+        st.dataframe(pd.DataFrame([{'source': r.get('source_id'), 'text': r.get('quote') or r.get('text'), 'reason': r['reason']}
+                                   for r in fs['removed']]), hide_index=True, width='stretch')
+    if fs['provisions']:
+        st.markdown('**Provisions to check**')
+        st.dataframe(pd.DataFrame(fs['provisions'])[['fact_id', 'article_id', 'provision', 'decision']], hide_index=True, width='stretch')
 
-st.download_button('Download report (HTML)', core.report_html(cid, case, res, edited, reviewer, date.today().isoformat()),
-                   file_name=f'report_{cid}.html', mime='text/html')
+# ---------------------------------------------------------------- graph
+with tab_graph:
+    st.caption('Case in the centre → parties → what each gave → facts → provisions to check. Dashed = not yet accepted or set aside. Hover a dot for its text.')
+    N, E = core.graph_data(cid, case, res, table)
+    html_graph = core.graph_html(N, E)
+    if hasattr(st, 'iframe'):
+        st.iframe(html_graph, height=620)
+    else:
+        import streamlit.components.v1 as components
+        components.html(html_graph, height=620)
+
+st.download_button('Download fact sheet and report (HTML)', core.report_html(cid, case, res, table, reviewer, date.today().isoformat(), fs),
+                   file_name=f'fact_sheet_{cid}.html', mime='text/html')

@@ -1,7 +1,7 @@
 """EvidenceBound Facts-to-Law: core pipeline shared by the Streamlit app.
 Facts only -> grounding and neutrality checks -> retrieve provisions -> LLM links -> citation checks -> human review.
 All cases and all provision texts in this demo are synthetic, not UAE law."""
-import re, json, time, html as H, urllib.request, urllib.error
+import os, re, json, time, html as H, urllib.request, urllib.error
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -34,30 +34,50 @@ def groq_json(key, model, system, user, retries=2):
     return None, 'rate limited'
 
 # ---------------------------------------------------------------- demo data
+# Each source: [label, kind, text, party role or '' for a record]. Parties: role -> synthetic name.
 CASES = {
+ 'POLICE-001': {'domain': 'police', 'title': 'Police: theft of a bag from a parked car',
+   'parties': {'Victim': 'Sara M. (synthetic)', 'Witness': 'Car park attendant (synthetic)', 'Officer': 'Duty officer (synthetic)'},
+   'sources': {
+     'S1': ['Victim statement', 'stated', 'On 3 November 2026 at about 19:15 I parked my car on level 2 of the City Mall car park. '
+            'I returned at 20:40 and the rear left window was broken. My black laptop bag was missing from the back seat. '
+            'The bag held a laptop worth about AED 4,500 and my work ID card. The person who did this was obviously a professional thief.', 'Victim'],
+     'S2': ['Witness statement', 'stated', 'At about 20:05 I heard glass breaking on level 2. '
+            'I saw a man in a grey hoodie walking quickly towards the stairs carrying a black bag. I did not see his face.', 'Witness'],
+     'S3': ['CCTV review log', 'documented', 'Camera L2-07 shows a person in a grey hoodie at the victim\'s car at 20:03. '
+            'The same person leaves by stairwell B at 20:06 carrying a dark bag. Footage saved to evidence item EV-112.', ''],
+     'S4': ['Police report', 'documented', 'Complaint recorded at 21:30 on 3 November 2026 and signed by the victim. '
+            'Broken glass photographed at the scene. Witness contact details recorded.', 'Officer']}},
  'COURT-001': {'domain': 'court', 'title': 'Court: labour claim for unpaid wages and end-of-service amount',
+   'parties': {'Claimant': 'Former employee (synthetic)', 'Employer': 'Alpha Trading LLC (synthetic)'},
    'sources': {
      'S1': ['Claimant statement', 'stated', 'I worked for Alpha Trading LLC as a sales coordinator from 1 March 2021 to 31 July 2025. '
             'My last salary of AED 8,000 per month was not paid for June 2025 and July 2025. '
             'I resigned by email on 1 July 2025 and served 30 days notice. '
-            'The company has not paid my end-of-service amount. The manager was clearly dishonest with me.'],
+            'The company has not paid my end-of-service amount. The manager was clearly dishonest with me.', 'Claimant'],
      'S2': ['Employer statement', 'stated', 'Alpha Trading LLC confirms the claimant was employed from 1 March 2021. '
             'The company says the July 2025 salary was held because the claimant did not return a company laptop. '
-            'The company says the June 2025 salary was paid in cash on 5 July 2025.'],
-     'S3': ['Employment contract', 'documented', 'Unlimited-term contract dated 1 March 2021. Basic salary AED 5,000. Total salary AED 8,000. Notice period 30 days.'],
+            'The company says the June 2025 salary was paid in cash on 5 July 2025.', 'Employer'],
+     'S3': ['Employment contract', 'documented', 'Unlimited-term contract dated 1 March 2021. Basic salary AED 5,000. Total salary AED 8,000. Notice period 30 days.', ''],
      'S4': ['Bank statement extract', 'documented', 'No salary credit from Alpha Trading LLC in June 2025 or July 2025. '
-            'Salary credits of AED 8,000 appear every month from March 2021 to May 2025.']}},
+            'Salary credits of AED 8,000 appear every month from March 2021 to May 2025.', '']}},
  'HOSP-001': {'domain': 'hospital', 'title': 'Hospital: inpatient fall on a medical ward',
+   'parties': {'Patient': 'Bed 14, aged 81 (synthetic)', 'Nurse': 'Night nurse (synthetic)', 'Doctor': 'On-call doctor (synthetic)', 'Family': 'Daughter (synthetic)'},
    'sources': {
      'S1': ['Nurse incident report', 'stated', 'On 12 October 2026 at 02:40 the patient in bed 14 was found on the floor beside the bed. '
             'The bed rails were down. The call bell was out of reach. '
-            'The patient said she was trying to walk to the bathroom. The night staff were careless.'],
+            'The patient said she was trying to walk to the bathroom. The night staff were careless.', 'Nurse'],
      'S2': ['Admission record', 'documented', 'Patient aged 81, admitted 10 October 2026 with pneumonia. '
-            'Morse fall score on admission was 55. No fall reassessment is recorded after admission.'],
+            'Morse fall score on admission was 55. No fall reassessment is recorded after admission.', ''],
      'S3': ['Doctor review note', 'documented', 'Reviewed at 03:10 on 12 October 2026. Small bruise on left hip. '
-            'X-ray of the left hip ordered. X-ray at 06:00 showed no fracture.'],
-     'S4': ['Family contact record', 'documented', "The patient's daughter was informed by phone at 09:30 on 12 October 2026."]}},
+            'X-ray of the left hip ordered. X-ray at 06:00 showed no fracture.', 'Doctor'],
+     'S4': ['Family contact record', 'documented', "The patient's daughter was informed by phone at 09:30 on 12 October 2026.", 'Family']}},
 }
+
+def src_label(case, sid): return case['sources'][sid][0]
+def src_kind(case, sid): return case['sources'][sid][1]
+def src_text(case, sid): return case['sources'][sid][2]
+def src_party(case, sid): return case['sources'][sid][3] if len(case['sources'][sid]) > 3 else ''
 
 def load_library(path='law_library_demo.csv'):
     lib = pd.read_csv(path)
@@ -66,14 +86,20 @@ def load_library(path='law_library_demo.csv'):
 
 # ---------------------------------------------------------------- stage 1: facts
 FACT_SYSTEM = """You record facts for a reviewer. You do not judge.
-Output JSON: {"facts": [{"text": ..., "source_id": ..., "quote": ..., "kind": "stated" or "documented"}]}
-Rules: one fact per item; "quote" copied exactly from the source; write "text" neutrally and attribute claims
-("The employer says ..."); never add opinions, motives, blame or legal conclusions (no guilty, negligent, liable,
-careless, dishonest, at fault, breach); leave out opinions found in the sources; keep dates, amounts and times exactly."""
+Output JSON: {"facts": [{"text": ..., "source_id": ..., "quote": ..., "kind": "stated" or "documented"}],
+              "opinions": [{"source_id": ..., "quote": ...}]}
+Rules:
+1. Go through every sentence of every source. Each factual sentence becomes exactly one fact; do not merge or summarise.
+2. "quote" is the whole sentence copied exactly from the source.
+3. "text" restates it neutrally and attributes claims to the source ("The victim says ...", "The admission record shows ...").
+4. Never add opinions, motives, blame or legal conclusions (no guilty, negligent, liable, careless, dishonest, at fault, breach).
+5. A sentence that is an opinion, judgement or guess about a person goes in "opinions", not in "facts".
+6. Keep dates, amounts and times exactly as written."""
 
 def template_facts(case):
     facts = []
-    for sid, (label, kind, text) in case['sources'].items():
+    for sid in case['sources']:
+        label, kind, text = case['sources'][sid][:3]
         for sent in re.split(r'(?<=\.)\s+', text):
             if sent.strip():
                 facts.append({'text': f'{label}{":" if kind == "stated" else " shows:"} {sent.strip()}',
@@ -81,14 +107,15 @@ def template_facts(case):
     return facts
 
 def extract_facts(case, key, model):
-    src = '\n'.join(f'[{sid}] {l} ({k}): {t}' for sid, (l, k, t) in case['sources'].items())
+    src = '\n'.join(f'[{sid}] {v[0]} ({v[1]}): {v[2]}' for sid, v in case['sources'].items())
     out, note = groq_json(key, model, FACT_SYSTEM, 'Sources:\n' + src)
     facts = out.get('facts') if isinstance(out, dict) else None
+    opinions = (out.get('opinions') or []) if facts else []
     mode = 'Groq' if facts else f'Template ({note})'
     facts = facts or template_facts(case)
     for i, f in enumerate(facts, 1):
         f['fact_id'] = f'F{i}'
-    return facts, mode
+    return facts, opinions, mode
 
 # ---------------------------------------------------------------- stage 2: checks
 JUDGEMENT = ['guilty', 'innocent', 'negligent', 'negligence', 'liable', 'liability', 'careless', 'dishonest', 'at fault',
@@ -99,6 +126,7 @@ def check_facts(case, facts):
     kept, removed = [], []
     for f in facts:
         src = case['sources'].get(f.get('source_id'), ['', '', ''])[2]
+        f['party'] = src_party(case, f['source_id']) if f.get('source_id') in case['sources'] else ''
         if not f.get('quote') or _n(f['quote']) not in _n(src):
             removed.append({**f, 'reason': 'quote not found in source'}); continue
         hits = [w for w in JUDGEMENT if w in str(f.get('text', '')).lower()]
@@ -111,7 +139,10 @@ def check_facts(case, facts):
 SYNONYMS = {'salary': 'wage wages', 'paid': 'payment pay', 'credit': 'payment wage', 'held': 'deduct deduction',
             'resigned': 'notice end contract', 'end-of-service': 'gratuity end service', 'laptop': 'employer property tools',
             'employed': 'service years', 'floor': 'fall', 'found': 'fall incident', 'bruise': 'injury', 'x-ray': 'imaging injury',
-            'informed': 'family told disclosure', 'daughter': 'family', 'morse': 'fall risk score', 'reassessment': 'reassess risk'}
+            'informed': 'family told disclosure', 'daughter': 'family', 'morse': 'fall risk score', 'reassessment': 'reassess risk',
+            'missing': 'theft taking property', 'carrying': 'taking property', 'broken': 'breaking damage vehicle', 'glass': 'breaking damage vehicle',
+            'window': 'vehicle', 'car ': 'vehicle', 'camera': 'camera footage', 'footage': 'camera footage preserved', 'saw': 'witness',
+            'heard': 'witness', 'complaint': 'complaint victim recorded', 'worth': 'property value', 'bag': 'property'}
 def _expand(t):
     t = t.lower(); return t + ' ' + ' '.join(v for k, v in SYNONYMS.items() if k in t)
 
@@ -170,8 +201,11 @@ def check_links(links, facts, cands):
 
 # ---------------------------------------------------------------- run + report
 def run_case(case, law, key, model):
-    facts, fmode = extract_facts(case, key, model)
+    facts, opinions, fmode = extract_facts(case, key, model)
     kept, removed = check_facts(case, facts)
+    for o in opinions:   # opinions the LLM set aside are shown, not hidden
+        if o.get('source_id') in case['sources'] and _n(o.get('quote', '')) in _n(src_text(case, o['source_id'])):
+            removed.append({'source_id': o['source_id'], 'quote': o['quote'], 'text': o['quote'], 'reason': 'opinion, not a fact (set aside by AI)'})
     cands, lib = retrieve(law, case['domain'], kept)
     links, lmode = propose_links(kept, cands, lib, key, model)
     ok, bad = check_links(links, kept, cands)
@@ -186,20 +220,174 @@ def link_table(res, law):
         'demo_text': not bool(lib.loc[l['article_id'], 'official']), 'why': l['why'], 'confidence': l.get('confidence', ''),
         'decision': 'pending'} for l in res['links']])
 
-def report_html(cid, case, res, table, reviewer, today):
+def report_html(cid, case, res, table, reviewer, today, fs=None):
     e = lambda x: H.escape(str(x))
     rf = ''.join(f"<tr><td>{f['fact_id']}</td><td>{f['kind']}</td><td>{f['source_id']}</td><td>{e(f['text'])}</td></tr>" for f in res['facts'])
     rr = ''.join(f"<tr><td>{x.get('source_id','')}</td><td>{e(x.get('quote',''))}</td><td>{e(x['reason'])}</td></tr>" for x in res['removed'])
     rl = ''.join(f"<tr><td>{x.fact_id}</td><td>{x.article_id}{' <b>(DEMO)</b>' if x.demo_text else ''}</td><td>{e(x.provision)}</td>"
                  f"<td>{e(x.why)}</td><td>{x.confidence}</td><td>{x.decision}</td></tr>" for x in table.itertuples())
-    srcs = ''.join(f'<li><b>{s}</b> {e(l)}: {e(t)}</li>' for s, (l, k, t) in case['sources'].items())
+    def _orig(v):
+        if len(v) > 4 and v[4]:
+            m = v[4]; other = m['original'] if m['lang'] == 'ar' else m['translation']
+            return f"<div dir='rtl' style='text-align:right;color:#444;margin:4px 0'>{'Original Arabic' if m['lang']=='ar' else 'Arabic translation'}: {e(other)}</div>"
+        return ''
+    srcs = ''.join(f'<li><b>{s}</b> {e(v[0])}{" (voice, " + LANGS[v[4]["lang"]] + ")" if len(v) > 4 and v[4] else ""}: {e(v[2])}{_orig(v)}</li>'
+                   for s, v in case['sources'].items())
+    fs = fs or fact_sheet(case, res, table)
+    parties_html = ('<h2>Parties</h2><table><tr><th>Role</th><th>Name</th><th>Sources</th><th>Facts</th></tr>' +
+                    ''.join(f"<tr><td>{e(p['role'])}</td><td>{e(p['name'])}</td><td>{', '.join(p['sources'])}</td><td>{', '.join(p['facts'])}</td></tr>"
+                            for p in fs['parties']) + '</table>') if fs['parties'] else ''
+    timeline_html = ('<h2>Timeline</h2><table><tr><th>When</th><th>Fact</th><th>Source</th></tr>' +
+                     ''.join(f"<tr><td>{x['when']}</td><td>{e(x['fact'])}</td><td>{x['source']}</td></tr>" for x in fs['timeline']) + '</table>') if fs['timeline'] else ''
     return f"""<!DOCTYPE html><html><head><meta charset='utf-8'><title>{cid}</title><style>
 body{{font-family:system-ui,Arial;max-width:1000px;margin:24px auto;padding:0 16px;color:#222}}
 table{{border-collapse:collapse;width:100%;margin:8px 0 20px}}td,th{{border:1px solid #ccc;padding:6px;vertical-align:top;font-size:14px}}
 th{{background:#f3f3f3;text-align:left}}.note{{background:#fff4d6;padding:10px;border-radius:6px}}</style></head><body>
 <h1>{cid}: {e(case['title'])}</h1><p class='note'>Facts-only record and candidate provisions for human review. No finding of fault or liability.
 Provisions marked DEMO are synthetic test text, not law. Generated {today} | facts: {res['modes']['facts']} | links: {res['modes']['links']} | reviewer: {e(reviewer)}</p>
-<h2>Sources</h2><ul>{srcs}</ul><h2>Recorded facts</h2><table><tr><th>ID</th><th>Kind</th><th>Source</th><th>Fact</th></tr>{rf}</table>
+{parties_html}<h2>Sources</h2><ul>{srcs}</ul>{timeline_html}<h2>Recorded facts</h2><table><tr><th>ID</th><th>Kind</th><th>Source</th><th>Fact</th></tr>{rf}</table>
 <h2>Removed as opinion or ungrounded</h2><table><tr><th>Source</th><th>Text</th><th>Reason</th></tr>{rr}</table>
 <h2>Candidate provisions</h2><table><tr><th>Fact</th><th>Article</th><th>Provision</th><th>Why relevant</th><th>Confidence</th><th>Decision</th></tr>{rl}</table>
 </body></html>"""
+
+# ---------------------------------------------------------------- fact sheet: timeline
+MONTHS = 'january february march april may june july august september october november december'.split()
+DATE_RE = re.compile(r'(\d{1,2}) (' + '|'.join(m.capitalize() for m in MONTHS) + r') (\d{4})')
+TIME_RE = re.compile(r'\b(\d{2}):(\d{2})\b')
+
+def timeline(case, facts):
+    """Order facts that carry a time or date. A time without a date takes the last date seen in the same source."""
+    rows, last_date = [], {}
+    all_dates = [d for v in case['sources'].values() for d in DATE_RE.findall(v[2])]
+    case_date = (int(all_dates[-1][2]), MONTHS.index(all_dates[-1][1].lower()) + 1, int(all_dates[-1][0])) if all_dates else None
+    for f in facts:
+        sid = f['source_id']
+        q = f.get('quote', '') + ' ' + f.get('text', '')
+        d = DATE_RE.search(q)
+        if d:
+            last_date[sid] = (int(d.group(3)), MONTHS.index(d.group(2).lower()) + 1, int(d.group(1)))
+        else:
+            ds = DATE_RE.findall(src_text(case, sid))
+            if ds and sid not in last_date:
+                y, m, dd = ds[0][2], ds[0][1], ds[0][0]
+                last_date[sid] = (int(y), MONTHS.index(m.lower()) + 1, int(dd))
+        t = TIME_RE.search(q)
+        if not d and not t:
+            continue
+        date_key = last_date.get(sid) or case_date   # undated times: assume the incident day
+        if not date_key:
+            continue
+        hhmm = (int(t.group(1)), int(t.group(2))) if t else (99, 99)
+        rows.append({'when': f"{date_key[2]:02d}/{date_key[1]:02d}/{date_key[0]}" + (f" {hhmm[0]:02d}:{hhmm[1]:02d}" if t else ''),
+                     'sort': date_key + hhmm, 'fact_id': f['fact_id'], 'fact': f['text'], 'source': sid, 'kind': f['kind']})
+    return sorted(rows, key=lambda r: r['sort'])
+
+def fact_sheet(case, res, table):
+    """Structured case fact sheet: parties, evidence, facts by party, timeline, provisions, removed opinions."""
+    parties = [{'role': r, 'name': n, 'sources': [s for s in case['sources'] if src_party(case, s) == r],
+                'facts': [f['fact_id'] for f in res['facts'] if f.get('party') == r]} for r, n in case.get('parties', {}).items()]
+    evidence = [{'id': s, 'label': src_label(case, s) + (' (voice, ' + LANGS[case['sources'][s][4]['lang']] + ')' if len(case['sources'][s]) > 4 and case['sources'][s][4] else ''),
+                 'kind': src_kind(case, s), 'from': src_party(case, s) or 'record',
+                 'facts': [f['fact_id'] for f in res['facts'] if f['source_id'] == s]} for s in case['sources']]
+    return {'parties': parties, 'evidence': evidence, 'timeline': timeline(case, res['facts']),
+            'stated': [f for f in res['facts'] if f['kind'] == 'stated'],
+            'documented': [f for f in res['facts'] if f['kind'] == 'documented'],
+            'provisions': table.to_dict('records') if len(table) else [], 'removed': res['removed']}
+
+# ---------------------------------------------------------------- knowledge graph
+GRAPH_COLORS = {'case': '#534AB7', 'party': '#D4537E', 'source': '#888780', 'stated': '#378ADD', 'documented': '#1D9E75',
+                'provision': '#BA7517', 'accept': '#3B6D11', 'reject': '#A32D2D', 'opinion': '#E24B4A'}
+
+def graph_data(cid, case, res, table):
+    N, E = [], []
+    def node(i, label, group, size=14, title=''):
+        N.append({'id': i, 'label': label, 'color': GRAPH_COLORS[group], 'size': size, 'title': title or label, 'group': group})
+    node(cid, cid, 'case', 30, case['title'])
+    for r, n in case.get('parties', {}).items():
+        node('P:' + r, r, 'party', 18, n); E.append({'from': cid, 'to': 'P:' + r, 'label': 'HAS_PARTY'})
+    for s, v in case['sources'].items():
+        node('S:' + s, f'{s} {v[0]}', 'source', 14, v[2])
+        party = src_party(case, s)
+        if party:
+            E.append({'from': 'P:' + party, 'to': 'S:' + s, 'label': 'GAVE' if v[1] == 'stated' else 'IN_RECORD'})
+        else:
+            E.append({'from': cid, 'to': 'S:' + s, 'label': 'HAS_RECORD'})
+    for f in res['facts']:
+        short = f['text'].split(': ', 1)[-1]
+        node('F:' + f['fact_id'], f['fact_id'], f['kind'], 11, short)
+        E.append({'from': 'S:' + f['source_id'], 'to': 'F:' + f['fact_id'], 'label': 'SUPPORTS'})
+    for i, o in enumerate(res['removed']):
+        if o.get('source_id') in case['sources']:
+            node(f'O:{i}', 'Opinion', 'opinion', 10, f"{o.get('quote', '')} ({o['reason']})")
+            E.append({'from': 'S:' + o['source_id'], 'to': f'O:{i}', 'label': 'REMOVED', 'dashes': True})
+    for x in (table.to_dict('records') if len(table) else []):
+        if x['decision'] == 'reject':
+            continue
+        pid = 'L:' + x['article_id']
+        if pid not in {n['id'] for n in N}:
+            node(pid, x['article_id'], 'provision', 15, x['provision'])
+        E.append({'from': 'F:' + x['fact_id'], 'to': pid, 'label': 'ACCEPTED' if x['decision'] == 'accept' else 'CHECK',
+                  'dashes': x['decision'] != 'accept', 'color': GRAPH_COLORS['accept'] if x['decision'] == 'accept' else None})
+    return N, E
+
+def _safe_json(x):
+    # case text and AI output end up inside <script>: escape anything that could close the tag or open HTML
+    return json.dumps(x).replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
+
+def graph_html(N, E, height=560):
+    legend = ''.join(f"<span style='margin-right:14px'><span style='display:inline-block;width:10px;height:10px;border-radius:50%;"
+                     f"background:{c};margin-right:4px'></span>{k}</span>"
+                     for k, c in [('Case', GRAPH_COLORS['case']), ('Party', GRAPH_COLORS['party']), ('Source', GRAPH_COLORS['source']),
+                                  ('Stated fact', GRAPH_COLORS['stated']), ('Documented fact', GRAPH_COLORS['documented']),
+                                  ('Provision', GRAPH_COLORS['provision']), ('Removed opinion', GRAPH_COLORS['opinion'])])
+    return f"""<div style='font:13px system-ui,Arial;color:#555;margin-bottom:6px'>{legend}</div>
+<div id='g' style='height:{height}px;border:1px solid #ddd;border-radius:10px'></div>
+<script src='https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js'></script>
+<script>
+const nodes = new vis.DataSet({_safe_json(N)});
+const edges = new vis.DataSet({_safe_json([{**e, 'arrows': 'to', 'font': {'size': 9, 'color': '#999', 'strokeWidth': 0},
+                                            'color': {'color': e.get('color') or '#bbb'}} for e in E])});
+new vis.Network(document.getElementById('g'), {{nodes, edges}}, {{
+  nodes: {{shape: 'dot', font: {{size: 12, color: '#333'}}, borderWidth: 0}},
+  edges: {{smooth: {{type: 'continuous'}}, width: 1}},
+  physics: {{solver: 'forceAtlas2Based', forceAtlas2Based: {{gravitationalConstant: -60, springLength: 90}}, stabilization: {{iterations: 200}}}},
+  interaction: {{hover: true, tooltipDelay: 100}}
+}});
+</script>"""
+
+# ---------------------------------------------------------------- voice: Whisper transcription + bilingual translation
+GROQ_STT_URL = 'https://api.groq.com/openai/v1/audio/transcriptions'
+STT_MODEL = 'whisper-large-v3-turbo'
+LANGS = {'ar': 'Arabic', 'en': 'English'}
+
+def groq_transcribe(key, audio_bytes, filename='speech.wav', language='en'):
+    """Speech to text in the spoken language. Returns (text or None, note)."""
+    if not key:
+        return None, 'no key'
+    boundary = 'ftl' + os.urandom(8).hex()
+    parts = []
+    for name, value in (('model', STT_MODEL), ('language', language), ('response_format', 'json'), ('temperature', '0')):
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
+    safe_name = re.sub(r'[^A-Za-z0-9._-]', '_', filename) or 'speech.wav'
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+                 f'Content-Type: application/octet-stream\r\n\r\n'.encode() + audio_bytes + b'\r\n')
+    parts.append(f'--{boundary}--\r\n'.encode())
+    req = urllib.request.Request(GROQ_STT_URL, data=b''.join(parts), headers={
+        'Authorization': 'Bearer ' + key, 'Content-Type': f'multipart/form-data; boundary={boundary}', 'User-Agent': 'facts-to-law-demo'})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return json.loads(r.read().decode()).get('text', '').strip(), 'ok'
+    except urllib.error.HTTPError as e:
+        return None, 'rate limited, try again in a minute' if e.code == 429 else f'speech service error {e.code}'
+    except Exception as e:
+        return None, type(e).__name__
+
+TRANSLATE_SYSTEM = """You are a careful legal and medical translator.
+Translate the user's text from {src} to {tgt}. Translate faithfully: do not add, remove, soften or summarise anything,
+keep names, dates, times, amounts and numbers exactly, and keep opinions as the speaker said them.
+Output JSON: {{"translation": "..."}}"""
+
+def translate(key, model, text, src, tgt):
+    out, note = groq_json(key, model, TRANSLATE_SYSTEM.format(src=LANGS[src], tgt=LANGS[tgt]), text)
+    t = out.get('translation') if isinstance(out, dict) else None
+    return (t.strip(), 'ok') if t else (None, note)

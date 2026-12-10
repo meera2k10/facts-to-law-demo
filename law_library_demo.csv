@@ -11,3 +11,9 @@ DEMO-POL-2,hospital,Demo Hospital Policy: Falls Prevention,2,Environment safety,
 DEMO-POL-3,hospital,Demo Hospital Policy: Incident Reporting,1,Reporting a patient incident,Staff report any patient incident in the incident system before the end of the shift.,,2026-12-10,False
 DEMO-POL-4,hospital,Demo Hospital Policy: Post-fall care,1,Medical review after a fall,A doctor reviews the patient after a fall within one hour and orders imaging if injury is suspected.,,2026-12-10,False
 DEMO-POL-5,hospital,Demo Hospital Policy: Open Disclosure,1,Informing the family,"The patient and, with consent, the family are told about an incident causing harm as soon as practical and within 24 hours.",,2026-12-10,False
+DEMO-PEN-1,police,Demo Penal Code,1,Theft,Taking movable property that belongs to another person without consent and with intent to keep it.,,2026-12-10,False
+DEMO-PEN-2,police,Demo Penal Code,2,Theft from a vehicle,Theft committed by breaking into or opening a vehicle is treated as an aggravated form of theft.,,2026-12-10,False
+DEMO-PEN-3,police,Demo Penal Code,3,Damage to property,Breaking or damaging property belonging to another person on purpose.,,2026-12-10,False
+DEMO-PRC-1,police,Demo Criminal Procedure Rules,1,Recording the victim's complaint,The officer records the victim's complaint in writing with the date and time and reads it back to the victim for signature.,,2026-12-10,False
+DEMO-PRC-2,police,Demo Criminal Procedure Rules,2,Preserving camera footage,Camera footage that may show the incident is requested and preserved before it is overwritten.,,2026-12-10,False
+DEMO-PRC-3,police,Demo Criminal Procedure Rules,3,Witness statements,Witnesses are identified and their statements recorded separately from the victim's statement.,,2026-12-10,False
