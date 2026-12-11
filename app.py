@@ -7,6 +7,12 @@ import pandas as pd
 import streamlit as st
 import ftl_core as core
 
+CORE_VERSION_NEEDED = 4
+if getattr(core, 'CORE_VERSION', 0) < CORE_VERSION_NEEDED:
+    st.error('ftl_core.py on GitHub is an older version than app.py. Upload app.py, ftl_core.py and '
+             'Facts_to_Law_Scenarios.xlsx together (same folder as app.py), then reboot the app.')
+    st.stop()
+
 st.set_page_config(page_title='Facts-to-Law workspace', page_icon='⚖️', layout='wide', initial_sidebar_state='expanded', menu_items={})
 st.markdown("""<style>
 #MainMenu, [data-testid="stMainMenu"], [data-testid="stDecoration"], .stDeployButton, [data-testid="stAppDeployButton"],

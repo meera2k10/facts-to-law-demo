@@ -7,6 +7,7 @@ import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
+CORE_VERSION = 4
 GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions'
 GROQ_STT_URL = 'https://api.groq.com/openai/v1/audio/transcriptions'
 DEFAULT_MODEL = 'openai/gpt-oss-120b'
