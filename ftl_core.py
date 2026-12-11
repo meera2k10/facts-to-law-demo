@@ -109,8 +109,33 @@ def load_workbook_data(path):
     opts = [(r['case_id'], int(float(r['option_no'] or 0)), r['option'], _kw(r['for_keywords']), _kw(r['against_keywords']), r['consequence'])
             for r in x.get('Options', pd.DataFrame(columns=['case_id', 'option_no', 'option', 'for_keywords', 'against_keywords',
                                                             'consequence'])).to_dict('records')]
+    def sheet(name, cols):
+        return x.get(name, pd.DataFrame(columns=cols)).to_dict('records')
+    for r in x['Claims'].to_dict('records'):
+        c = claims.get(r['case_id'], {}).get(int(float(r['claim_no'])))
+        if c is not None:
+            c.update({'raised_by': r.get('raised_by', ''), 'against': r.get('against', ''), 'remedy': r.get('remedy', ''),
+                      'law_ids': [l.strip() for l in r.get('law_ids', '').split(',') if l.strip()]})
+    board, edges, tl, tests = {}, {}, {}, {}
+    for r in sheet('BoardNodes', ['case_id']):
+        if r['case_id']:
+            board.setdefault(r['case_id'], []).append({'id': r['node_id'], 'k': r['kind'], 't': r['title'], 's': r['subtitle'],
+                'col': int(float(r['col'] or 0)), 'y': int(float(r['y'] or 0)), 'badge': r['badge'], 'hue': r['hue']})
+    for r in sheet('BoardEdges', ['case_id']):
+        if r['case_id']:
+            edges.setdefault(r['case_id'], []).append([r['from'], r['to'], r['label'], r['type'] or 'l'])
+    for r in sheet('Timeline', ['case_id']):
+        if r['case_id']:
+            tl.setdefault(r['case_id'], []).append([r['when'], r['label'], [n.strip() for n in r['node_ids'].split(';') if n.strip()]])
+    for r in sheet('EvidenceTests', ['case_id']):
+        if r['case_id']:
+            tests.setdefault(r['case_id'], []).append({'test_id': r['test_id'], 'claim_no': int(float(r['claim_no'] or 0)),
+                'test': r['test'], 'holder': r['holder'], 'scope': r['scope'], 'if_for': r['if_supports_claim'],
+                'if_against': r['if_against_claim']})
+    if 'established' not in laws.columns:
+        laws['established'] = 'yes'
     return {'cases': cases, 'laws': laws, 'links': links, 'claims': claims, 'steps': steps, 'exclusions': excl,
-            'conflicts': conf, 'options': opts}
+            'conflicts': conf, 'options': opts, 'board': board, 'edges': edges, 'timeline': tl, 'tests': tests}
 
 def src_party(case, sid):
     v = case['sources'].get(sid, [])
@@ -298,22 +323,43 @@ def weigh_fact(f):
     w = REL_W.get(f.get('reliability'), 1.0 if f['kind'] == 'documented' else 0.5)
     return w * {'verified': 1.2, 'pending': 1.0, 'disputed': 0.5}.get(f['status'], 0)
 
-def claim_view(data, cid, claim_no, facts, gap_rev):
+_STOP = set('the and for from with that this was were not any of to a an or on in by its'.split())
+
+def _words(s):
+    return {w for w in re.findall(r'[a-z]{5,}', _n(s)) if w not in _STOP}
+
+def test_closes_gap(test_text, gap_record, claim_text):
+    """A reviewed test closes a gap when they share a specific word that is not already in the claim."""
+    return bool((_words(test_text) & _words(gap_record)) - _words(claim_text))
+
+def claim_view(data, cid, claim_no, facts, gap_rev, results=None):
+    """results: reviewed evidence tests, each {claim_no, side ('for'|'against'|'unclear'), reason, source_id, test}."""
     c = data['claims'].get(cid, {}).get(claim_no)
     if not c:
         return None
     usable = [f for f in facts if f['usable']]
+    mine = [r for r in (results or []) if r['claim_no'] == claim_no]
+    res_src = {r['source_id'] for r in (results or [])}
+    usable_rules = [f for f in usable if f['source_id'] not in res_src]
     items = {'for': [], 'against': [], 'gap': []}
     for kws, stance, reason, rec in c['rules']:
-        hits = [f for f in usable if any(k in _n(f['quote']) for k in kws)]
+        hits = [f for f in usable_rules if any(k in _n(f['quote']) for k in kws)]
         if not hits:
             continue
         it = {'facts': [f['fact_id'] for f in hits[:2]], 'reason': reason, 'record': rec,
               'kinds': sorted({f['kind'] for f in hits[:2]}), 'parties': sorted({f['party'] or 'record' for f in hits[:2]})}
         if stance == 'gap':
             gk = f'{cid}|{claim_no}|{reason}'
-            it['gap_key'], it['received'] = gk, bool(gap_rev.get(gk))
+            closed_by = next((r['test'] for r in mine if r['side'] in ('for', 'against') and test_closes_gap(r['test'], rec, c['claim'])), '')
+            it['gap_key'], it['received'], it['closed_by'] = gk, bool(gap_rev.get(gk)) or bool(closed_by), closed_by
         items.get(stance, items['gap']).append(it)
+    for r in mine:
+        if r['side'] not in ('for', 'against'):
+            continue
+        fids = [f['fact_id'] for f in usable if f['source_id'] == r['source_id']][:2]
+        if fids:
+            items[r['side']].append({'facts': fids, 'reason': r['reason'], 'record': '', 'kinds': ['documented'],
+                                     'parties': [r.get('holder') or 'record'], 'test': True})
     w = {f['fact_id']: weigh_fact(f) for f in usable}
     fw = sum(max(w.get(i, 0) for i in it['facts']) for it in items['for'])
     aw = sum(max(w.get(i, 0) for i in it['facts']) for it in items['against'])
@@ -333,8 +379,8 @@ def claim_view(data, cid, claim_no, facts, gap_rev):
     return {'claim_no': claim_no, 'claim': c['claim'], **items, 'lean_for': round(100 * lean), 'certainty': round(100 * certainty),
             'status': status, 'open_gaps': open_gaps}
 
-def all_claims(data, cid, facts, gap_rev):
-    return [v for v in (claim_view(data, cid, n, facts, gap_rev) for n in sorted(data['claims'].get(cid, {}))) if v]
+def all_claims(data, cid, facts, gap_rev, results=None):
+    return [v for v in (claim_view(data, cid, n, facts, gap_rev, results) for n in sorted(data['claims'].get(cid, {}))) if v]
 
 def claim_sentence(cv):
     lean = cv['lean_for']
@@ -921,3 +967,217 @@ Confirmed as a human decision: {'yes' if so.get('confirmed') else 'no'}</p>
 <h2>Audit trail</h2><table><tr><th>Time</th><th>Who</th><th>Change</th></tr>{rows_a}</table>
 <p class='note'>Synthetic demo. Law rows are plain-English summaries with real law names and article numbers; check the official text.
 The assessment weighs recorded evidence; it is not a finding of fact or law. Confidence scores are not probabilities of fault.</p></body></html>"""
+
+# ================================================================ v4: claim cards, evidence requests, evidence board
+REQ_STATES = ['requested', 'in progress', 'received', 'reviewed']
+REQ_LABEL = {'': 'Not requested', 'requested': 'Requested', 'in progress': 'In progress', 'received': 'Received, to review',
+             'reviewed': 'Reviewed', 'overdue': 'Overdue'}
+
+def request_state(req, today):
+    """req: dict with status and due (date ISO). Returns the display state, with overdue for open requests past due."""
+    if not req:
+        return ''
+    st_ = req.get('status', 'requested')
+    if st_ in ('requested', 'in progress') and req.get('due') and req['due'] < today:
+        return 'overdue'
+    return st_
+
+def established_laws(data, ids):
+    out = []
+    for lid in ids:
+        r = law_row(data, lid)
+        est = str(r.get('established', 'yes')).strip().lower() or 'yes'
+        if est in ('yes', 'policy'):
+            out.append({'law_id': lid, 'label': law_label(data, lid), 'summary': r.get('summary', ''), 'url': r.get('source_url', ''),
+                        'kind': 'internal policy' if est == 'policy' else 'law'})
+    return out
+
+def claim_card(data, cid, cv, facts, case, requests, today):
+    """Everything one expandable claim card needs: who says what, the evidence each side holds, the expected standard, tests."""
+    meta = data['claims'].get(cid, {}).get(cv['claim_no'], {})
+    by = {f['fact_id']: f for f in facts}
+    def side(items):
+        out = []
+        for it in items:
+            for i in it['facts'][:1]:
+                f = by.get(i)
+                if f:
+                    out.append({'fact': i, 'text': short_text(f, case, 18), 'who': f['party'] or 'record', 'reliability': f['reliability'],
+                                'why': it['reason'], 'test': it.get('test', False)})
+        return out
+    tests = []
+    for t in data.get('tests', {}).get(cid, []):
+        if t['claim_no'] != cv['claim_no']:
+            continue
+        r = requests.get(t['test_id'], {})
+        tests.append({**t, 'state': request_state(r, today), 'req': r})
+    return {'raised_by': meta.get('raised_by', ''), 'against': meta.get('against', ''), 'remedy': meta.get('remedy', ''),
+            'laws': established_laws(data, meta.get('law_ids', [])),
+            'hidden_laws': [l for l in meta.get('law_ids', []) if l not in [x['law_id'] for x in established_laws(data, meta.get('law_ids', []))]],
+            'for': side(cv['for']), 'against_ev': side(cv['against']), 'gaps': cv['gap'], 'tests': tests}
+
+def request_draft(t, req, case_id):
+    """Plain-text request a department receives. Only the minimum scope, no case story (PDPL data minimisation)."""
+    return (f"Evidence request {req.get('ref', '')} for case {case_id}\n"
+            f"Record: {t['test']}\nScope (only this): {req.get('scope') or t['scope']}\nFormat: {req.get('format', 'Export or certified copy')}\n"
+            f"Due: {req.get('due', '')}  Priority: {req.get('priority', 'Normal')}\n"
+            + (f"Note: {req['note']}\n" if req.get('note') else '')
+            + "Please send only the record above. Do not add other personal data.")
+
+_HUES = {'violet': ('#EEEDFE', '#3C3489'), 'orange': ('#FAECE7', '#712B13'), 'aqua': ('#E1F5EE', '#085041'),
+         'green': ('#EAF3DE', '#27500A'), 'yellow': ('#FAEEDA', '#633806'), '': ('#F1EFE8', '#444441')}
+
+BOARD_CSS = """
+*{box-sizing:border-box}body{margin:0;font-family:"Source Sans Pro",-apple-system,Segoe UI,Arial,sans-serif;color:#1f1e1d;background:#fff}
+button{font:inherit;font-size:12px;padding:3px 10px;border:1px solid #c9c7bf;border-radius:7px;background:#fff;color:#1f1e1d;cursor:pointer}
+button:hover{background:#f4f3ee}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 8px;font-size:12px;color:#5f5e5a}
+.key{display:inline-flex;align-items:center;gap:5px;margin-right:6px}.sw{display:inline-block;width:16px;height:0;border-top:2px solid}
+.tl{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 8px}.tl button.on{background:#EEEDFE;color:#3C3489;border-color:#7F77DD}
+.wrap{overflow-x:auto}
+.eb{position:relative;width:862px;height:580px;border:1px solid #e3e1d9;border-radius:12px;background:#FAF9F6;overflow:hidden;touch-action:none}
+.eb svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.cd{position:absolute;width:150px;padding:7px 8px;border-radius:10px;background:#fff;border:1px solid #b4b2a9;cursor:grab;user-select:none;transition:opacity .15s}
+.cd:focus-visible{outline:2px solid #534AB7;outline-offset:2px}
+.hd{display:flex;gap:6px;align-items:flex-start}
+.av{width:24px;height:24px;flex:none;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:600;line-height:1}
+.av.p{border-radius:50%}.av.d{border-radius:5px}.av i{font-size:15px}
+.t1{font-size:13px;font-weight:600;line-height:1.25;overflow-wrap:anywhere}.t2{font-size:11px;color:#5f5e5a;line-height:1.3;margin-top:2px}
+.cd.doc{border-radius:3px 12px 3px 3px}.cd.gap{border:1.5px dashed #BA7517}.cd.gap.rq{border-color:#378ADD}.cd.gap.ov{border-color:#E24B4A}
+.cd.gap.rv{border:1.5px solid #1D9E75}
+.cd.q{border:2px solid #1f1e1d}.cd.q .t1{font-size:12px;overflow-wrap:normal;word-break:keep-all}
+.cd.law{border-color:#1D9E75}.cd.dim{opacity:.15}.cd.sel{outline:2px solid #534AB7}
+.st{font-size:11px;margin-top:4px;font-weight:600}
+.chip{position:absolute;transform:translate(-50%,-50%);font-size:11px;padding:1px 7px;border-radius:9px;background:#fff;border:1px solid #d3d1c7;color:#5f5e5a;white-space:nowrap;pointer-events:none;transition:opacity .15s}
+.chip.c{color:#A32D2D;border:1.5px solid #E24B4A;font-size:12px;font-weight:600;padding:3px 9px}
+.chip.g{color:#854F0B;border-color:#EF9F27}.chip.w{color:#0F6E56;border-color:#5DCAA5}
+.chip.hide,.ln.hide{opacity:0}
+#info{margin-top:8px;font-size:14px;min-height:40px}#list{font-size:14px}
+"""
+
+BOARD_JS = """
+const C=[10,240,470,700],COL={l:'#888780',c:'#E24B4A',g:'#BA7517',w:'#1D9E75'};
+const ST={'':['Not requested','#854F0B'],requested:['Requested','#185FA5'],'in progress':['In progress','#185FA5'],
+ received:['Received, to review','#3C3489'],reviewed:['Reviewed','#0F6E56'],overdue:['Overdue','#A32D2D']};
+N.forEach(n=>{n.x=C[n.col]||10;n.y=Math.round(n.y*YS);});
+const home=N.map(n=>[n.x,n.y]);
+const board=document.getElementById('board'),eg=document.getElementById('eg'),info=document.getElementById('info'),list=document.getElementById('list');
+const byId={};let sel=null,tsel=null;const segs=[];
+const hint='Click a card to follow its connections, or pick a moment above. Drag cards to rearrange. Dashed cards are records still needed: request them below the board.';
+function mk(tag,cls,txt){const e=document.createElement(tag);if(cls)e.className=cls;if(txt!=null)e.textContent=txt;return e;}
+function avatar(bg,fg,cls){const a=mk('span','av '+cls);a.setAttribute('aria-hidden','true');a.style.background=bg;a.style.color=fg;return a;}
+N.forEach(n=>{
+ const s=REQ[n.id]||null;
+ let cls='cd '+({doc:'doc',gap:'gap',question:'q',law:'law'}[n.k]||'');
+ if(n.k==='gap'&&s){cls+=s.state==='reviewed'?' rv':s.state==='overdue'?' ov':s.state?' rq':'';}
+ const b=mk('div',cls);b.tabIndex=0;b.setAttribute('role','button');b.style.left=n.x+'px';b.style.top=n.y+'px';
+ const hd=mk('div','hd');const h=HUE[n.hue]||HUE[''];
+ if(n.k==='person'){const a=avatar(h[0],h[1],'p');a.textContent=n.badge||'?';hd.appendChild(a);}
+ else if(n.k==='doc'){const a=avatar(h[0],h[1],'d');a.innerHTML='<i class="ti '+(n.badge||'ti-file')+'"></i>';hd.appendChild(a);}
+ else if(n.k==='law'){const a=avatar(HUE.green[0],HUE.green[1],'d');a.innerHTML='<i class="ti ti-scale"></i>';hd.appendChild(a);}
+ else if(n.k==='question'){const a=avatar('#F1EFE8','#1f1e1d','d');a.innerHTML='<i class="ti ti-pin"></i>';hd.appendChild(a);}
+ else if(n.k==='gap'){const a=avatar(HUE.yellow[0],HUE.yellow[1],'d');a.innerHTML='<i class="ti ti-file-search"></i>';hd.appendChild(a);}
+ const tx=mk('div');tx.append(mk('div','t1',n.t),mk('div','t2',n.s));hd.appendChild(tx);b.appendChild(hd);
+ if(n.k==='gap'){const k=s?s.state:'';const lab=(ST[k]||ST[''])[0]+(s&&s.extra?' · '+s.extra:'');const st=mk('div','st',lab);st.style.color=(ST[k]||ST[''])[1];b.appendChild(st);}
+ b.setAttribute('aria-label',n.t+', '+n.s);board.appendChild(b);n.el=b;byId[n.id]=n;
+ let sx,sy,ox,oy,mv=false;
+ b.addEventListener('pointerdown',e=>{b.setPointerCapture(e.pointerId);sx=e.clientX;sy=e.clientY;ox=n.x;oy=n.y;mv=false;});
+ b.addEventListener('pointermove',e=>{if(!b.hasPointerCapture(e.pointerId))return;const dx=e.clientX-sx,dy=e.clientY-sy;if(Math.abs(dx)+Math.abs(dy)>4)mv=true;
+  if(mv){n.x=Math.max(0,Math.min(board.clientWidth-b.offsetWidth,ox+dx));n.y=Math.max(0,Math.min(board.clientHeight-b.offsetHeight,oy+dy));b.style.left=n.x+'px';b.style.top=n.y+'px';draw();}});
+ b.addEventListener('pointerup',e=>{if(b.hasPointerCapture(e.pointerId))b.releasePointerCapture(e.pointerId);if(!mv)pick(n.id);});
+ b.addEventListener('keydown',e=>{const s={ArrowLeft:[-10,0],ArrowRight:[10,0],ArrowUp:[0,-10],ArrowDown:[0,10]}[e.key];
+  if(s){e.preventDefault();n.x=Math.max(0,n.x+s[0]);n.y=Math.max(0,n.y+s[1]);b.style.left=n.x+'px';b.style.top=n.y+'px';draw();}
+  if(e.key==='Enter'||e.key===' '){e.preventDefault();pick(n.id);}});
+});
+const tl=document.getElementById('tl');
+T.forEach((t,i)=>{const b=mk('button','',t[0]+' · '+t[1]);b.type='button';b.onclick=()=>{tsel=(tsel===i)?null:i;sel=null;
+ [...tl.children].forEach((c,j)=>c.classList.toggle('on',j===tsel));apply();};tl.appendChild(b);});
+const chips=E.map(([a,b,l,k])=>{const c=mk('div','chip '+(k==='l'?'':k),l);board.appendChild(c);return c;});
+function box(n){return {x:n.x,y:n.y,w:n.el.offsetWidth,h:n.el.offsetHeight};}
+function edgePt(r,tx,ty){const cx=r.x+r.w/2,cy=r.y+r.h/2,dx=tx-cx,dy=ty-cy;if(!dx&&!dy)return[cx,cy];
+ const s=Math.min(dx?(r.w/2+3)/Math.abs(dx):1e9,dy?(r.h/2+3)/Math.abs(dy):1e9);return[cx+dx*s,cy+dy*s];}
+function draw(){eg.innerHTML='';
+ E.forEach(([a,b,l,k],i)=>{const A=box(byId[a]),B=box(byId[b]);const ac=[A.x+A.w/2,A.y+A.h/2],bc=[B.x+B.w/2,B.y+B.h/2];
+  const p1=edgePt(A,bc[0],bc[1]),p2=edgePt(B,ac[0],ac[1]);
+  const ln=document.createElementNS('http://www.w3.org/2000/svg','line');
+  ln.setAttribute('x1',p1[0]);ln.setAttribute('y1',p1[1]);ln.setAttribute('x2',p2[0]);ln.setAttribute('y2',p2[1]);
+  ln.setAttribute('stroke',COL[k]);ln.setAttribute('stroke-width',k==='c'?2.6:1.5);if(k==='c'||k==='g')ln.setAttribute('stroke-dasharray','6 4');
+  if(k!=='c')ln.setAttribute('marker-end','url(#ah)');ln.setAttribute('class','ln');ln.dataset.i=i;eg.appendChild(ln);segs[i]=[p1,p2];});
+ placeChips();apply();}
+function placeChips(){const boxes=N.map(n=>box(n)),placed=[],W=board.clientWidth,Hh=board.clientHeight;
+ const ov=(r,b)=>r.x<b.x+b.w+2&&b.x<r.x+r.w+2&&r.y<b.y+b.h+2&&b.y<r.y+r.h+2;
+ const hit=(r)=>r.x<2||r.y<2||r.x+r.w>W-2||r.y+r.h>Hh-2||boxes.some(b=>ov(r,b))||placed.some(b=>ov(r,b));
+ E.forEach((e,i)=>{const [p1,p2]=segs[i],c=chips[i],w=c.offsetWidth,h=c.offsetHeight;const dx=p2[0]-p1[0],dy=p2[1]-p1[1],L=Math.hypot(dx,dy)||1,nx=-dy/L,ny=dx/L;
+  let best=null;
+  outer:for(const t of [0.5,0.4,0.6,0.3,0.7,0.2,0.8]){for(const o of [0,14,-14,24,-24,34,-34,46,-46]){
+   const cx=p1[0]+dx*t+nx*o,cy=p1[1]+dy*t+ny*o,r={x:cx-w/2,y:cy-h/2,w,h};if(!hit(r)){best=[cx,cy,r];break outer;}}}
+  if(!best){const cx=(p1[0]+p2[0])/2,cy=(p1[1]+p2[1])/2;best=[cx,cy,{x:cx-w/2,y:cy-h/2,w,h}];c.dataset.forced='1';}
+  c.style.left=best[0]+'px';c.style.top=best[1]+'px';placed.push(best[2]);});}
+function related(){if(sel)return new Set([sel,...E.filter(e=>e[0]===sel||e[1]===sel).flatMap(e=>[e[0],e[1]])]);
+ if(tsel!=null)return new Set(T[tsel][2]);return null;}
+function apply(){const R=related();
+ N.forEach(n=>{n.el.classList.toggle('dim',!!R&&!R.has(n.id));n.el.classList.toggle('sel',n.id===sel);});
+ E.forEach(([a,b],i)=>{const on=!R||(sel?(a===sel||b===sel):(R.has(a)&&R.has(b)));chips[i].classList.toggle('hide',!on);
+  const ln=eg.querySelector('[data-i="'+i+'"]');if(ln)ln.classList.toggle('hide',!on);});
+ info.innerHTML='';
+ if(sel){const n=byId[sel];const d0=mk('div','',n.t+' — '+n.s);d0.style.fontWeight='600';info.append(d0);
+  E.filter(e=>e[0]===sel||e[1]===sel).forEach(([a,b,l])=>{const d=mk('div','',byId[a].t+' → '+l+' → '+byId[b].t);d.style.color='#5f5e5a';info.appendChild(d);});
+  if(REQ[sel]&&REQ[sel].detail){const d=mk('div','',REQ[sel].detail);d.style.color='#185FA5';info.appendChild(d);}}
+ else if(tsel!=null){const d=mk('div','',T[tsel][0]+': '+T[tsel][1]);d.style.fontWeight='600';info.appendChild(d);}
+ else{const d=mk('div','',hint);d.style.color='#5f5e5a';info.appendChild(d);}}
+function pick(id){sel=(sel===id)?null:id;tsel=null;[...tl.children].forEach(c=>c.classList.remove('on'));apply();}
+document.getElementById('reset').onclick=()=>{N.forEach((n,i)=>{[n.x,n.y]=home[i];n.el.style.left=n.x+'px';n.el.style.top=n.y+'px';});sel=null;tsel=null;[...tl.children].forEach(c=>c.classList.remove('on'));draw();};
+const tg=document.getElementById('toggle'),wrap=document.getElementById('wrap');
+tg.onclick=()=>{const show=list.hidden;list.hidden=!show;wrap.hidden=show;tg.setAttribute('aria-pressed',String(show));
+ tg.textContent=show?'Board view':'Text list';
+ if(show){list.innerHTML='';E.forEach(([a,b,l,k])=>list.appendChild(mk('li','',byId[a].t+' → '+l+' → '+byId[b].t+({c:' (conflict)',g:' (record still needed)',w:' (law or policy)'}[k]||''))));}};
+draw();new ResizeObserver(draw).observe(board);
+"""
+
+def board_html(data, cid, requests=None, today='', height=590, yscale=1.22):
+    """Evidence board: people, records, gaps, the key question and laws, joined by labelled strings. Gap cards show request status."""
+    nodes = data.get('board', {}).get(cid, [])
+    if not nodes:
+        return None
+    ids = {n['id'] for n in nodes}
+    edges = [e for e in data.get('edges', {}).get(cid, []) if e[0] in ids and e[1] in ids]
+    tl = [[t[0], t[1], [i for i in t[2] if i in ids]] for t in data.get('timeline', {}).get(cid, [])]
+    # law cards: hide articles that are not established
+    est = {r['law_id']: str(r.get('established', 'yes')).lower() for r in data['laws'].to_dict('records')}
+    keep = []
+    for n in nodes:
+        if n['k'] == 'law' and est.get(n['badge'], 'yes') == 'no':
+            continue
+        keep.append(n)
+    ids = {n['id'] for n in keep}
+    edges = [e for e in edges if e[0] in ids and e[1] in ids]
+    tests = {t['test_id']: t for t in data.get('tests', {}).get(cid, [])}
+    req = {}
+    for nid, r in (requests or {}).items():
+        if nid in ids:
+            stt = request_state(r, today)
+            extra = ''
+            if stt in ('requested', 'in progress', 'overdue') and r.get('due'):
+                extra = 'due ' + r['due'][5:]
+            elif stt == 'reviewed':
+                extra = {'for': 'supports claim', 'against': 'against claim', 'unclear': 'inconclusive'}.get(r.get('side', ''), '')
+            t = tests.get(nid, {})
+            detail = f"Request {r.get('ref', '')} to {t.get('holder', '')}: {REQ_LABEL.get(stt, stt)}" + (f" — {r['result']}" if r.get('result') else '')
+            req[nid] = {'state': stt, 'extra': extra, 'detail': detail}
+    clean = [{k: n[k] for k in ('id', 'k', 't', 's', 'col', 'y', 'badge', 'hue')} for n in keep]
+    head = ("<!doctype html><html><head><meta charset='utf-8'>"
+            "<link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css'>"
+            f"<style>{BOARD_CSS}.eb{{height:{height}px}}</style></head><body>")
+    body = ("<div class='bar'><button id='reset' type='button'>Reset</button><button id='toggle' type='button' aria-pressed='false'>Text list</button>"
+            "<span class='key'><span class='sw' style='border-color:#888780'></span>link</span>"
+            "<span class='key'><span class='sw' style='border-color:#E24B4A;border-top-style:dashed'></span>conflict</span>"
+            "<span class='key'><span class='sw' style='border-color:#BA7517;border-top-style:dashed'></span>record would answer</span>"
+            "<span class='key'><span class='sw' style='border-color:#1D9E75'></span>law or policy</span></div>"
+            "<div class='tl' id='tl' role='group' aria-label='Timeline'></div>"
+            "<div class='wrap' id='wrap'><div class='eb' id='board' role='group' aria-label='Evidence board. Tab to a card and press Enter to show its connections.'>"
+            "<svg aria-hidden='true'><defs><marker id='ah' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='7' markerHeight='7' orient='auto-start-reverse'>"
+            "<path d='M1 1L9 5L1 9' fill='none' stroke='context-stroke' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/></marker></defs>"
+            "<g id='eg'></g></svg></div></div><div id='info' aria-live='polite'></div><ol id='list' hidden></ol>")
+    data_js = (f"<script>const N={_safe_json(clean)};const E={_safe_json(edges)};const T={_safe_json(tl)};"
+               f"const YS={yscale};const REQ={_safe_json(req)};const HUE={_safe_json(_HUES)};{BOARD_JS}</script></body></html>")
+    return head + body + data_js

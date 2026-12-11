@@ -37,7 +37,7 @@ OWNER_CODE = secret('OWNER_CODE')
 ss = st.session_state
 for k, v in (('ai_runs', 0), ('runs_done', set()), ('owner', False), ('fact_rev', {}), ('link_rev', {}), ('gap_rev', {}),
              ('extra', {}), ('signoff', {}), ('result', {}), ('assess_ai', {}), ('brief_ar', {}), ('claim_ai', {}),
-             ('voice_draft', None), ('wb_bytes', None), ('audit', {}), ('chosen', {})):
+             ('voice_draft', None), ('wb_bytes', None), ('audit', {}), ('chosen', {}), ('requests', {})):
     ss.setdefault(k, v)
 
 def runs_left():
@@ -113,13 +113,30 @@ def case_with_extra(cid):
     case = copy.deepcopy(DATA['cases'][cid])
     for sid, v in ss.extra.get(cid, {}).items():
         case['sources'][sid] = copy.deepcopy(v)
-        if sid not in case['reliability']:
+        meta = v[4] if len(v) > 4 and isinstance(v[4], dict) else {}
+        if meta.get('reliability'):
+            case['reliability'][sid] = meta['reliability']
+        elif sid not in case['reliability']:
             case['reliability'][sid] = 'party record' if v[1] == 'documented' else 'interested party'
     return case
 
+TODAY = date.today().isoformat()
+
+def test_results(cid):
+    """Reviewed evidence requests, as inputs to the claim weighing."""
+    out = []
+    tests = {t['test_id']: t for t in DATA.get('tests', {}).get(cid, [])}
+    for tid, r in ss.requests.get(cid, {}).items():
+        t = tests.get(tid)
+        if t and r.get('status') == 'reviewed' and r.get('source_id'):
+            reason = f"{t['holder']}: " + (t['if_for'] if r['side'] == 'for' else t['if_against'] if r['side'] == 'against' else 'result inconclusive')
+            out.append({'claim_no': t['claim_no'], 'side': r['side'], 'reason': reason, 'source_id': r['source_id'], 'test': t['test'],
+                        'holder': t['holder']})
+    return out
+
 def reviewed(cid, res):
     facts, links = core.apply_review(res, ss.fact_rev.get(cid, {}), ss.link_rev.get(cid, {}))
-    claims = core.all_claims(DATA, cid, facts, ss.gap_rev.get(cid, {}))
+    claims = core.all_claims(DATA, cid, facts, ss.gap_rev.get(cid, {}), test_results(cid))
     return facts, links, claims
 
 def due_label(n):
@@ -138,7 +155,136 @@ if not ss.get('seeded') and 'LAB-2026-305' in DATA['cases']:
     ss.fact_rev[cid0] = rev
     ss.link_rev[cid0] = {(l['fact_key'], l['law_id']): 'accept' for l in r0['links'] if l['fact_key'] in rev and rev[l['fact_key']]['status'] == 'verified'}
     ss.audit[cid0] = [{'time': 'earlier today', 'who': 'Case officer (demo)', 'what': 'Verified contract and bank statement facts; marked the cash-payment claim as disputed; accepted their law links.'}]
+    from datetime import timedelta
+    d = lambda n: (date.today() + timedelta(days=n)).isoformat()
+    ss.requests[cid0] = {
+        'handover': {'ref': 'REQ-305-01', 'status': 'received', 'scope': 'Laptop issued to Anil P., July 2025', 'due': d(1), 'priority': 'High',
+                     'format': 'Export or certified copy', 'note': '', 'requested_by': 'Case officer (demo)', 'sent': d(-3),
+                     'result': 'IT asset register: laptop issued to Anil P. is marked received at the IT desk on 31 July 2025, signed by the IT desk officer.',
+                     'by_dept': 'IT department'},
+        'camera': {'ref': 'REQ-305-02', 'status': 'requested', 'scope': 'Entrance camera, 31 July 2025, 16:00-20:00', 'due': d(-1),
+                   'priority': 'Normal', 'format': 'Video clip with time stamp', 'note': '', 'requested_by': 'Case officer (demo)', 'sent': d(-4)},
+    }
+    ss.audit[cid0].append({'time': 'earlier today', 'who': 'Case officer (demo)', 'what': 'Requested the IT asset record (REQ-305-01) and the entrance camera (REQ-305-02).'})
+    ss.audit[cid0].append({'time': 'earlier today', 'who': 'IT department', 'what': 'REQ-305-01 result sent: asset register entry.'})
     ss.seeded = True
+
+# ---------------------------------------------------------------- evidence requests
+PRIORITIES = ['Normal', 'High', 'Urgent']
+FORMATS = ['Export or certified copy', 'Screenshot with time stamp', 'Video clip with time stamp', 'Signed letter', 'Log file (CSV)']
+STATE_ICON = {'': '⚪', 'requested': '🔵', 'in progress': '🔵', 'received': '🟣', 'reviewed': '🟢', 'overdue': '🔴'}
+
+def new_ref(cid):
+    n = sum(len(v) for v in ss.requests.values()) + 1
+    return f"REQ-{cid.split('-')[-1]}-{n:02d}"
+
+def request_form(cid, t, key):
+    """Analyst fills in what the department needs. Pre-filled: record, holder, minimum scope."""
+    from datetime import timedelta
+    with st.form(f'rq-{key}', border=False):
+        st.markdown(f"**{t['test']}**  \nTo: **{t['holder']}**")
+        scope = st.text_input('Scope (the minimum needed)', t['scope'], max_chars=200)
+        c1, c2, c3 = st.columns(3)
+        due = c1.date_input('Due by', date.today() + timedelta(days=3), min_value=date.today())
+        pr = c2.selectbox('Priority', PRIORITIES)
+        fmt = c3.selectbox('Format', FORMATS)
+        note = st.text_input('Note to the department (optional)', max_chars=200, placeholder='e.g. include the export time')
+        ok = st.checkbox('I confirm the scope is the minimum needed and no case details are shared (PDPL Art. 5).')
+        if st.form_submit_button('Send request', type='primary'):
+            if not ok:
+                st.error('Tick the privacy confirmation first.')
+            elif core.has_words(note, core.JUDGEMENT):
+                st.error('The note contains a judgement word. Keep it neutral.')
+            else:
+                r = {'ref': new_ref(cid), 'status': 'requested', 'scope': scope.strip(), 'due': due.isoformat(), 'priority': pr,
+                     'format': fmt, 'note': note.strip(), 'requested_by': ss.get('reviewer_name', 'Reviewer'), 'sent': TODAY}
+                ss.requests.setdefault(cid, {})[t['test_id']] = r
+                log(cid, f"Evidence request {r['ref']} sent to {t['holder']}: {t['test']} (due {r['due']}).")
+                st.rerun()
+
+def review_form(cid, t, r, key, case):
+    st.markdown(f"**Result from {t['holder']}** ({r['ref']})")
+    st.info(r.get('result', ''))
+    st.caption(f"If it supports the claim: {t['if_for']}  \nIf it goes against the claim: {t['if_against']}")
+    side = st.radio('This result…', ['supports the claim', 'goes against the claim', 'is inconclusive'], key=f'side-{key}', index=None)
+    if st.button('Add to the evidence', key=f'rv-{key}', type='primary', disabled=side is None):
+        sd = {'supports the claim': 'for', 'goes against the claim': 'against', 'is inconclusive': 'unclear'}[side]
+        n = len(case['sources']) + 1
+        while f'S{n}' in case['sources']:
+            n += 1
+        sid = f'S{n}'
+        ss.extra.setdefault(cid, {})[sid] = [f"{t['holder']} record ({r['ref']})", 'documented', r['result'], '',
+                                             {'reliability': 'official record', 'test': t['test_id']}]
+        r.update({'status': 'reviewed', 'side': sd, 'source_id': sid, 'reviewed_by': ss.get('reviewer_name', 'Reviewer')})
+        log(cid, f"{r['ref']} reviewed: {side}. Added as {sid} (official record).")
+        st.rerun()
+
+def pop(label, key):
+    try:
+        return st.popover(label, width='stretch', key=key)
+    except TypeError:
+        return st.popover(label, use_container_width=True)
+
+def claim_card_ui(cid, cv, card, a, case):
+    lead = {'Most likely yes': '🟢', 'Most likely not': '🔴'}.get(a['verdict'], '🟠')
+    open_tests = sum(1 for t in card['tests'] if t['state'] in ('', 'overdue', 'received'))
+    with st.expander(f"{lead} Claim {cv['claim_no']}: {cv['claim']} — {a['verdict']} · {a['confidence']} confidence"
+                     + (f" · {open_tests} test(s) to act on" if open_tests else ''), expanded=(cv['claim_no'] == 1 or open_tests > 0)):
+        who = f"Raised by **{_h.escape(card['raised_by'] or 'the case record')}**" + (f" · concerns **{_h.escape(card['against'])}**" if card['against'] else '') \
+              + (f" · at stake: {_h.escape(card['remedy'])}" if card['remedy'] else '')
+        st.markdown(who)
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown('**✔ Evidence for the claim**')
+            for e in card['for'] or []:
+                st.markdown(f"- {'🧪 ' if e['test'] else ''}{_h.escape(e['text'])}  \n  <small>{_h.escape(e['who'])} · {e['reliability']} · {e['fact']}</small>", unsafe_allow_html=True)
+            if not card['for']:
+                st.caption('Nothing recorded yet.')
+        with c2:
+            st.markdown('**✘ Evidence against the claim**')
+            for e in card['against_ev'] or []:
+                st.markdown(f"- {'🧪 ' if e['test'] else ''}{_h.escape(e['text'])}  \n  <small>{_h.escape(e['who'])} · {e['reliability']} · {e['fact']}</small>", unsafe_allow_html=True)
+            if not card['against_ev']:
+                st.caption('Nothing recorded yet.')
+        if card['for'] and card['against_ev']:
+            st.markdown("<div style='border-left:4px solid #E24B4A;padding:4px 10px;margin:4px 0'>⚡ The two sides conflict. "
+                        "The tests below are the records that would settle it.</div>", unsafe_allow_html=True)
+        st.markdown(f"**Assessment:** {a['icon']} {a['verdict']} ({a['confidence']}) — {_h.escape(a['text'])}")
+        if card['laws']:
+            st.markdown('**Expected standard**')
+            for l in card['laws']:
+                link = f" · [official text]({l['url']})" if l['url'] else ''
+                st.markdown(f"- ⚖️ **{_h.escape(l['label'])}** ({l['kind']}): {_h.escape(l['summary'])}{link}")
+        if card['hidden_laws']:
+            st.caption('A provision is linked but its article number is not confirmed, so it is not shown. Check the official text.')
+        if card['tests']:
+            st.markdown('**Evidence tests**')
+            for t in card['tests']:
+                r, stt = t['req'], t['state']
+                key = f"{cid}-{t['test_id']}"
+                line = f"{STATE_ICON.get(stt, '⚪')} **{_h.escape(t['test'])}** — {_h.escape(t['holder'])} · {core.REQ_LABEL.get(stt, stt)}"
+                if r.get('due') and stt in ('requested', 'in progress', 'overdue'):
+                    line += f" (due {r['due']})"
+                if stt == 'reviewed':
+                    line += ' · ' + {'for': 'supports the claim', 'against': 'goes against the claim', 'unclear': 'inconclusive'}[r['side']]
+                cc1, cc2 = st.columns([4, 1.2])
+                cc1.markdown(line)
+                cc1.caption(f"Yes-side if: {t['if_for']} · No-side if: {t['if_against']}")
+                with cc2:
+                    if stt == '':
+                        with pop('Request', f'pr-{key}'):
+                            request_form(cid, t, key)
+                    elif stt == 'received':
+                        with pop('Review result', f'pv-{key}'):
+                            review_form(cid, t, r, key, case)
+                    elif stt in ('requested', 'in progress', 'overdue'):
+                        with pop('Details', f'pd-{key}'):
+                            st.code(core.request_draft(t, r, cid), language=None)
+                            st.caption('Copy this into an email if the department is not on the system. The department sees only this.')
+                            if st.button('Cancel request', key=f'cx-{key}'):
+                                ss.requests[cid].pop(t['test_id'], None); log(cid, f"{r['ref']} cancelled."); st.rerun()
+                    else:
+                        st.caption(f"{r.get('ref', '')} ✓")
 
 # ---------------------------------------------------------------- header + worklist
 st.title('⚖️ EvidenceBound Facts-to-Law')
@@ -219,7 +365,8 @@ if ai_a and ai_a[0] == case_json:
 b = core.brief(case, facts, claims, conflicts, steps, role)
 options = core.options_view(DATA, cid, facts)
 
-t_brief, t_evid, t_dec = st.tabs(['📝 Brief', '🔎 Evidence', '✅ Decide'])
+open_req = sum(1 for r in ss.requests.get(cid, {}).values() if core.request_state(r, TODAY) in ('requested', 'in progress', 'overdue', 'received'))
+t_brief, t_evid, t_req, t_dec = st.tabs(['📝 Brief', '🔎 Evidence', f'📥 Requests ({open_req})' if open_req else '📥 Requests', '✅ Decide'])
 
 # ================================================================ BRIEF
 with t_brief:
@@ -304,6 +451,16 @@ with t_brief:
 
 # ================================================================ EVIDENCE
 with t_evid:
+    bh = core.board_html(DATA, cid, ss.requests.get(cid, {}), TODAY)
+    if bh:
+        st.markdown('#### Evidence board')
+        st.caption('Who said what, which record backs it, where the sides conflict, which record would settle it, and the rule that applies. '
+                   'Dashed cards are records still needed: request them in the claim cards below.')
+        show_html(bh, 760)
+    st.markdown('#### Claims')
+    for cv in claims:
+        claim_card_ui(cid, cv, core.claim_card(DATA, cid, cv, facts, case, ss.requests.get(cid, {}), TODAY), assessments[cv['claim_no']], case)
+
     st.markdown('#### Key facts')
     kf = core.key_facts(facts, claims, conflicts, case)
     st.dataframe(pd.DataFrame(kf), hide_index=True, width='stretch',
@@ -338,7 +495,7 @@ with t_evid:
         if changed:
             log(cid, 'Fact check: ' + '; '.join(changed)); st.rerun()
 
-    st.markdown('#### Evidence map')
+    st.markdown('#### Weigh a claim (argument graph)')
     opts = [cv['claim'] for cv in claims] + ['✏️ Write my own claim (AI)']
     pick = st.radio('Claim', opts, key=f'claim-{cid}', label_visibility='collapsed')
     cv = None
@@ -375,7 +532,7 @@ with t_evid:
                 grev[k] = r
             log(cid, 'Records: ' + '; '.join(f"{n} {'received' if r else 'reopened'}" for _, r, n in diff)); st.rerun()
 
-    if st.toggle(f"🕸️ Show knowledge graph (centred on the {c['central']['type'].lower()})", key=f'kg-{cid}'):
+    if st.toggle(f"🕸️ Show all facts as a star graph (centred on the {c['central']['type'].lower()})", key=f'kg-{cid}'):
         N, E = core.entity_graph(cid, case, DATA, facts, links, claims)
         show_html(core.graph_html(N, E, 620), 680)
 
@@ -479,6 +636,51 @@ with t_evid:
             st.dataframe(pd.DataFrame(setaside), hide_index=True, width='stretch')
 
 # ================================================================ DECIDE
+with t_req:
+    st.markdown('#### Requests for this case')
+    tests = {t['test_id']: t for t in DATA.get('tests', {}).get(cid, [])}
+    rq = ss.requests.get(cid, {})
+    if rq:
+        st.dataframe(pd.DataFrame([{'ref': r['ref'], 'record': tests.get(k, {}).get('test', k), 'to': tests.get(k, {}).get('holder', ''),
+                                    'status': f"{STATE_ICON.get(core.request_state(r, TODAY), '')} {core.REQ_LABEL.get(core.request_state(r, TODAY))}",
+                                    'due': r.get('due', ''), 'priority': r.get('priority', ''), 'claim': tests.get(k, {}).get('claim_no', '')}
+                                   for k, r in rq.items()]), hide_index=True, width='stretch')
+    else:
+        st.caption('No requests yet. Open a claim card in the Evidence tab and press Request on a test.')
+    st.divider()
+    st.markdown('#### Department inbox (demo)')
+    st.caption('What a department sees: only the record, the scope, the due date and the format. No case story, no other evidence. '
+               'In a real system each department would log in to its own inbox.')
+    holders = sorted({t['holder'] for v in DATA.get('tests', {}).values() for t in v})
+    dept = st.selectbox('View as department', holders, key='dept')
+    items = [(xcid, k, r, t) for xcid, reqs in ss.requests.items() for k, r in reqs.items()
+             for t in [next((t for t in DATA.get('tests', {}).get(xcid, []) if t['test_id'] == k), None)] if t and t['holder'] == dept]
+    if not items:
+        st.info(f'No requests for {dept}.')
+    for xcid, k, r, t in items:
+        stt = core.request_state(r, TODAY)
+        with st.container(border=True):
+            st.markdown(f"{STATE_ICON.get(stt, '')} **{r['ref']}** · {core.REQ_LABEL.get(stt)} · due {r.get('due', '')} · {r.get('priority', '')}")
+            st.markdown(f"**Record:** {_h.escape(t['test'])}  \n**Scope (only this):** {_h.escape(r.get('scope', ''))}  \n**Format:** {r.get('format', '')}"
+                        + (f"  \n**Note:** {_h.escape(r['note'])}" if r.get('note') else ''))
+            key = f"d-{xcid}-{k}"
+            if stt in ('requested', 'overdue'):
+                if st.button('Start work', key=f'{key}-start'):
+                    r['status'] = 'in progress'; log(xcid, f"{r['ref']} started by {dept}.", who=dept); st.rerun()
+            if stt in ('requested', 'in progress', 'overdue'):
+                res_txt = st.text_area('Result (what the record shows, in plain facts)', key=f'{key}-res', max_chars=600,
+                                       placeholder='e.g. The asset register shows the laptop marked received on 31 July 2025.')
+                if st.button('Send result', key=f'{key}-send', type='primary', disabled=not res_txt.strip()):
+                    if core.has_words(res_txt, core.JUDGEMENT):
+                        st.error('Please state what the record shows, without judgement words.')
+                    else:
+                        r.update({'status': 'received', 'result': res_txt.strip(), 'by_dept': dept})
+                        log(xcid, f"{r['ref']} result sent by {dept}.", who=dept); st.rerun()
+            elif stt == 'received':
+                st.caption('Sent. Waiting for the case officer to review it.')
+            elif stt == 'reviewed':
+                st.caption('Reviewed by the case officer.')
+
 with t_dec:
     st.markdown(f"<div class='final-banner'>👤 {core.HUMAN_FINAL}</div>", unsafe_allow_html=True)
     st.markdown('#### Laws and confidence')
